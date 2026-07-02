@@ -2,28 +2,50 @@ from __future__ import annotations
 
 import uuid
 
+from django.db import transaction
 from django.db.models import Q
+from django.utils import timezone
 from rest_framework import status
+from rest_framework.exceptions import ValidationError as DRFValidationError
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.models import User
+from core.phone import to_e164_display
 from admin_panel.auth.authentication import AdminJWTAuthentication
 from admin_panel.auth.models import AdminUser
 from admin_panel.staff_mgmt.models import StaffProfile
 from admin_panel.subscriptions.models import CustomerStaffAssignment
+from astrology.services.horoscope_profile_service import apply_profile_edit_horoscope
 from master.models import Branch as MasterBranch
 from profiles.models import UserProfile
 from profiles.utils import get_profile_completion_data
+from astrology.charts import star_name as nakshatra_name_from_number
+from admin_panel.profile_filters import apply_profile_list_filters, apply_profile_status_filter
+from admin_panel.profile_porutham_filters import apply_porutham_match_filters
+from admin_panel.profile_porutham_filters import apply_porutham_match_filters
 from profiles.views import _build_profile_data_for_user
 
 from admin_panel.audit_log.mixins import AuditLogMixin
 from admin_panel.audit_log.models import AuditLog
+from admin_panel.audit_log.utils import create_audit_log
+
+from admin_panel.staff_profiles.registration import (
+    _first_drf_error,
+    apply_profile_sections,
+    create_user_and_profile_sections,
+    parse_request_data_and_files,
+    save_profile_uploads,
+    validate_core_create_fields,
+)
 
 from .merge_service import merge_user_accounts
-from .patch_helpers import SECTION_HANDLERS
 from .serializers import AdminProfileListSerializer, _age_from_dob
+
+STAFF_VERIFY_FORBIDDEN_MSG = "Profile verification requires Branch Manager or Admin role."
+STAFF_DELETE_FORBIDDEN_MSG = "Profile deletion requires Admin role."
 
 
 def _staff_profile_for_admin_user(user):
@@ -113,6 +135,11 @@ def _build_list_row(user: User) -> dict:
             caste_name = rel.caste
     marital = pers.marital_status.name if pers and pers.marital_status_id else ""
     gender_display = user.get_gender_display() if user.gender else ""
+    horoscope = getattr(user, "horoscope_profile", None)
+    pr_star = horoscope.pr_star if horoscope else None
+    star_display = ""
+    if horoscope:
+        star_display = (horoscope.star_name or "").strip() or nakshatra_name_from_number(pr_star)
     return {
         "matri_id": user.matri_id or "",
         "name": user.name or "",
@@ -121,6 +148,8 @@ def _build_list_row(user: User) -> dict:
         "religion": religion_name,
         "caste": caste_name,
         "marital_status": marital,
+        "pr_star": pr_star,
+        "star": star_display,
         "plan": plan_name,
         "assigned_staff": staff_name,
         "verified": bool(profile and profile.admin_verified),
@@ -138,10 +167,10 @@ class AdminProfileListAPIView(APIView):
     @property
     def paginator(self):
         if not hasattr(self, "_paginator"):
-            from rest_framework.settings import api_settings
+            # Use admin panel standard pagination (supports page_size param).
+            from admin_panel.pagination import StandardPagination
 
-            pc = api_settings.DEFAULT_PAGINATION_CLASS
-            self._paginator = pc() if pc else None
+            self._paginator = StandardPagination()
         return self._paginator
 
     def paginate_queryset(self, queryset, request):
@@ -157,36 +186,29 @@ class AdminProfileListAPIView(APIView):
             "user_religion__religion",
             "user_religion__caste_fk",
             "user_personal__marital_status",
+            "user_location__district",
+            "user_education__highest_education",
+            "user_education__occupation",
+            "user_photos",
+            "horoscope_profile",
             "staff_assignment__staff",
         )
 
-        search = (request.query_params.get("search") or "").strip()
-        if search:
-            qs = qs.filter(Q(name__icontains=search) | Q(matri_id__icontains=search))
+        filter_by = (request.query_params.get("filter") or "all").strip()
+        qs, ferr = apply_profile_status_filter(qs, filter_by)
+        if ferr:
+            return Response(
+                {"success": False, "error": {"code": 400, "message": ferr}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        gender = (request.query_params.get("gender") or "").strip().upper()
-        if gender in {"M", "F", "O"}:
-            qs = qs.filter(gender=gender)
-
-        religion_id = request.query_params.get("religion_id")
-        if religion_id:
-            qs = qs.filter(user_religion__religion_id=religion_id)
-
-        plan = (request.query_params.get("plan") or "").strip()
-        if plan.isdigit():
-            qs = qs.filter(user_plan__plan_id=int(plan))
-        elif plan:
-            qs = qs.filter(user_plan__plan__name__iexact=plan)
-
-        verified = (request.query_params.get("verified") or "").strip().lower()
-        if verified in {"true", "1", "yes"}:
-            qs = qs.filter(user_profile__admin_verified=True)
-        elif verified in {"false", "0", "no"}:
-            qs = qs.filter(Q(user_profile__admin_verified=False) | Q(user_profile__isnull=True))
-
-        staff_id = request.query_params.get("staff_id")
-        if staff_id:
-            qs = qs.filter(staff_assignment__staff_id=staff_id)
+        qs = apply_profile_list_filters(qs, request)
+        qs, perr = apply_porutham_match_filters(qs, request)
+        if perr:
+            return Response(
+                {"success": False, "error": {"code": 400, "message": perr}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         if (request.query_params.get("show_inactive") or "").strip().lower() not in {"1", "true", "yes"}:
             qs = qs.filter(is_active=True)
@@ -223,6 +245,7 @@ class StaffProfileListAPIView(AdminProfileListAPIView):
 class AdminProfileDetailAPIView(APIView):
     authentication_classes = [AdminJWTAuthentication]
     permission_classes = [IsAuthenticated]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def get(self, request, matri_id):
         user = _get_user_by_matri(matri_id)
@@ -249,27 +272,47 @@ class AdminProfileDetailAPIView(APIView):
         if not _can_edit(request, user):
             return Response({"success": False, "error": {"code": 403, "message": "Access denied"}}, status=403)
 
-        profile, _ = UserProfile.objects.get_or_create(user=user)
-        if "admin_verified" in request.data:
-            profile.admin_verified = bool(request.data["admin_verified"])
-            profile.save(update_fields=["admin_verified", "updated_at"])
-        if "has_horoscope" in request.data:
-            profile.has_horoscope = bool(request.data["has_horoscope"])
-            profile.save(update_fields=["has_horoscope", "updated_at"])
+        try:
+            data, files = parse_request_data_and_files(request)
+        except ValueError as exc:
+            return Response({"success": False, "error": {"code": 400, "message": str(exc)}}, status=400)
 
-        for key, handler in SECTION_HANDLERS.items():
-            if key not in request.data:
-                continue
-            payload = request.data[key]
-            if payload is None:
-                continue
-            if key == "about_me" and isinstance(payload, str):
-                handler(user, {"about_me": payload})
-            else:
-                handler(user, payload)
+        if getattr(request.user, "role", None) == AdminUser.ROLE_STAFF and "admin_verified" in data:
+            return Response(
+                {"success": False, "error": {"code": 403, "message": STAFF_VERIFY_FORBIDDEN_MSG}},
+                status=403,
+            )
+
+        profile, _ = UserProfile.objects.get_or_create(user=user)
+        try:
+            with transaction.atomic():
+                if "admin_verified" in data:
+                    profile.admin_verified = bool(data["admin_verified"])
+                    profile.save(update_fields=["admin_verified", "updated_at"])
+                apply_profile_sections(user, data)
+                apply_profile_edit_horoscope(user, profile, data)
+        except DRFValidationError as exc:
+            return Response(
+                {"success": False, "error": {"code": 400, "message": _first_drf_error(exc)}},
+                status=400,
+            )
+
+        save_profile_uploads(user, files)
+        completion = get_profile_completion_data(user)
+        user.is_registration_profile_completed = completion["profile_status"] == "completed"
+        user.save(update_fields=["is_registration_profile_completed", "updated_at"])
+
+        actor_nm = (getattr(request.user, "name", "") or "").strip()
+        create_audit_log(
+            request,
+            action=AuditLog.ACTION_UPDATE_PROFILE,
+            resource=f"profile:{user.matri_id}",
+            details=f"{actor_nm} updated profile data for {user.name}.",
+            target_profile_name=(user.name or "").strip(),
+            action_type=AuditLog.ACTION_TYPE_UPDATE_PROFILE,
+        )
 
         data = _build_profile_data_for_user(user, request, include_contact=True, include_family=True)
-        completion = get_profile_completion_data(user)
         p2 = UserProfile.objects.filter(user=user).first()
         data["admin"] = {
             "admin_verified": bool(p2 and p2.admin_verified),
@@ -281,6 +324,11 @@ class AdminProfileDetailAPIView(APIView):
         return Response({"success": True, "data": data})
 
     def delete(self, request, matri_id):
+        if getattr(request.user, "role", None) == AdminUser.ROLE_STAFF:
+            return Response(
+                {"success": False, "error": {"code": 403, "message": STAFF_DELETE_FORBIDDEN_MSG}},
+                status=403,
+            )
         if not _can_delete(request):
             return Response({"success": False, "error": {"code": 403, "message": "Insufficient permissions"}}, status=403)
         user = _get_user_by_matri(matri_id)
@@ -290,7 +338,19 @@ class AdminProfileDetailAPIView(APIView):
         anon = f"del{suffix}"[:20]
         user.mobile = anon
         user.is_active = False
-        user.save(update_fields=["mobile", "is_active", "updated_at"])
+        # Revoke every token issued so far so an already-logged-in user loses access
+        # immediately, instead of remaining authenticated until their token expires.
+        user.tokens_invalid_before = timezone.now()
+        user.save(update_fields=["mobile", "is_active", "tokens_invalid_before", "updated_at"])
+        actor_nm = (getattr(request.user, "name", "") or "").strip()
+        create_audit_log(
+            request,
+            action=AuditLog.ACTION_DELETE,
+            resource=f"profile:{user.matri_id}",
+            details=f"{actor_nm} deactivated profile for {user.name}.",
+            target_profile_name=(user.name or "").strip(),
+            action_type=AuditLog.ACTION_TYPE_UPDATE_PROFILE,
+        )
         return Response({"success": True, "data": {"matri_id": user.matri_id, "soft_deleted": True}})
 
 
@@ -302,6 +362,11 @@ class AdminProfileVerifyAPIView(AuditLogMixin, APIView):
         user = _get_user_by_matri(matri_id)
         if not user:
             return Response({"success": False, "error": {"code": 404, "message": "Profile not found"}}, status=404)
+        if getattr(request.user, "role", None) == AdminUser.ROLE_STAFF:
+            return Response(
+                {"success": False, "error": {"code": 403, "message": STAFF_VERIFY_FORBIDDEN_MSG}},
+                status=403,
+            )
         if not _can_edit(request, user):
             return Response({"success": False, "error": {"code": 403, "message": "Access denied"}}, status=403)
         completion = get_profile_completion_data(user)
@@ -315,14 +380,19 @@ class AdminProfileVerifyAPIView(AuditLogMixin, APIView):
                 {"success": False, "error": {"code": 400, "message": "Cannot verify an incomplete profile"}},
                 status=400,
             )
+        prev_v = profile.admin_verified
         profile.admin_verified = next_v
         profile.save(update_fields=["admin_verified", "updated_at"])
+        actor_nm = (getattr(request.user, "name", "") or "").strip()
+        verb = "verified" if profile.admin_verified else "unverified"
         self.log_action(
             action=AuditLog.ACTION_PROFILE_VERIFY if profile.admin_verified else AuditLog.ACTION_PROFILE_UNVERIFY,
             resource=f"profile:{user.matri_id}",
-            details=f"Profile verification set to {profile.admin_verified}.",
-            old_value={"verified": not profile.admin_verified},
+            details=f"{actor_nm} {verb} profile for {user.name}.",
+            old_value={"verified": prev_v},
             new_value={"verified": profile.admin_verified},
+            target_profile_name=(user.name or "").strip(),
+            action_type=AuditLog.ACTION_TYPE_UPDATE_PROFILE,
         )
         return Response(
             {
@@ -366,6 +436,15 @@ class AdminProfileAssignStaffAPIView(APIView):
                 status=400,
             )
         CustomerStaffAssignment.objects.update_or_create(user=user, defaults={"staff": sp})
+        actor_nm = (getattr(request.user, "name", "") or "").strip()
+        create_audit_log(
+            request,
+            action=AuditLog.ACTION_UPDATE_PROFILE,
+            resource=f"profile:{user.matri_id}",
+            details=f"{actor_nm} assigned staff {sp.name} for {user.name}.",
+            target_profile_name=(user.name or "").strip(),
+            action_type=AuditLog.ACTION_TYPE_UPDATE_PROFILE,
+        )
         return Response({"success": True, "data": {"matri_id": user.matri_id, "staff_id": sp.id, "staff_name": sp.name}})
 
 
@@ -393,8 +472,136 @@ class AdminProfileBlockAPIView(APIView):
             user.is_blocked = bool(request.data["blocked"])
         else:
             user.is_blocked = not getattr(user, "is_blocked", False)
-        user.save(update_fields=["is_blocked", "updated_at"])
+        update_fields = ["is_blocked", "updated_at"]
+        if user.is_blocked:
+            # Invalidate every token issued so far so active sessions are revoked
+            # immediately, not just on the next token refresh.
+            user.tokens_invalid_before = timezone.now()
+            update_fields.append("tokens_invalid_before")
+        user.save(update_fields=update_fields)
+        actor_nm = (getattr(request.user, "name", "") or "").strip()
+        create_audit_log(
+            request,
+            action=AuditLog.ACTION_UPDATE_PROFILE,
+            resource=f"profile:{user.matri_id}",
+            details=f"{actor_nm} set blocked={user.is_blocked} for {user.name}.",
+            target_profile_name=(user.name or "").strip(),
+            action_type=AuditLog.ACTION_TYPE_UPDATE_PROFILE,
+        )
         return Response({"success": True, "data": {"matri_id": user.matri_id, "is_blocked": user.is_blocked}})
+
+
+class AdminProfileCreateAPIView(APIView):
+    """Admin-side member registration (mirrors staff create, no OTP).
+
+    Admins have no staff record/branch of their own, so created profiles are
+    unassigned by default. An optional `staff_id` may be supplied to assign the
+    new member to a staff (the member's branch is then taken from that staff).
+    """
+
+    authentication_classes = [AdminJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
+
+    def post(self, request):
+        role = getattr(request.user, "role", None)
+        if role not in (AdminUser.ROLE_ADMIN, AdminUser.ROLE_BRANCH_MANAGER):
+            return Response(
+                {"success": False, "error": {"code": 403, "message": "Insufficient permissions"}},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        try:
+            data, files = parse_request_data_and_files(request)
+        except ValueError as exc:
+            return Response(
+                {"success": False, "error": {"code": 400, "message": str(exc)}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        errors, norm = validate_core_create_fields(data)
+        if errors:
+            first = next(iter(errors))
+            return Response(
+                {"success": False, "error": {"code": 400, "message": errors[first], "details": errors}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        staff = None
+        branch_pk = None
+        staff_id = data.get("staff_id")
+        if staff_id not in (None, "", 0, "0"):
+            try:
+                staff = StaffProfile.objects.select_related("branch").get(
+                    pk=int(staff_id), is_deleted=False
+                )
+            except (StaffProfile.DoesNotExist, ValueError, TypeError):
+                return Response(
+                    {"success": False, "error": {"code": 400, "message": "Staff not found or inactive"}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not staff.is_active:
+                return Response(
+                    {"success": False, "error": {"code": 400, "message": "Staff not found or inactive"}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if staff.branch_id:
+                branch_pk = (
+                    MasterBranch.objects.filter(code=staff.branch.code)
+                    .values_list("pk", flat=True)
+                    .first()
+                )
+        elif role == AdminUser.ROLE_BRANCH_MANAGER:
+            branch_pk = getattr(request.user, "branch_id", None)
+
+        try:
+            user = create_user_and_profile_sections(
+                name=norm["name"],
+                mobile=norm["mobile"],
+                gender=norm["gender"],
+                dob_iso=norm["dob_iso"],
+                email=norm["email"],
+                branch_pk=branch_pk,
+                data=data,
+                files=files,
+                staff=staff,
+            )
+        except DRFValidationError as exc:
+            return Response(
+                {"success": False, "error": {"code": 400, "message": _first_drf_error(exc)}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except Exception as exc:  # noqa: BLE001 - surface creation failure to caller
+            return Response(
+                {"success": False, "error": {"code": 400, "message": str(exc)}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        actor_nm = (getattr(request.user, "name", "") or "").strip()
+        create_audit_log(
+            request,
+            action=AuditLog.ACTION_CREATE_PROFILE,
+            resource=f"profile:{user.matri_id}",
+            details=f"{actor_nm} created profile for {user.name}.",
+            target_profile_name=(user.name or "").strip(),
+            action_type=AuditLog.ACTION_TYPE_CREATE_PROFILE,
+        )
+
+        return Response(
+            {
+                "success": True,
+                "message": f"Profile created successfully. Matri ID: {user.matri_id}.",
+                "data": {
+                    "matri_id": user.matri_id,
+                    "name": user.name,
+                    "phone": to_e164_display(user.mobile),
+                    "profile_completion_percentage": get_profile_completion_data(user)[
+                        "profile_completion_percentage"
+                    ],
+                },
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
 
 class AdminProfileMergeAPIView(APIView):
@@ -421,6 +628,15 @@ class AdminProfileMergeAPIView(APIView):
         if not primary or not duplicate:
             return Response({"success": False, "error": {"code": 404, "message": "Profile not found"}}, status=404)
         merge_user_accounts(primary, duplicate)
+        actor_nm = (getattr(request.user, "name", "") or "").strip()
+        create_audit_log(
+            request,
+            action=AuditLog.ACTION_UPDATE_PROFILE,
+            resource=f"profile:{primary.matri_id}",
+            details=f"{actor_nm} merged duplicate {duplicate.matri_id} into {primary.name}.",
+            target_profile_name=(primary.name or "").strip(),
+            action_type=AuditLog.ACTION_TYPE_UPDATE_PROFILE,
+        )
         return Response(
             {
                 "success": True,

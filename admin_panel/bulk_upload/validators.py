@@ -10,9 +10,13 @@ from django.core.validators import validate_email
 from django.db.models import Q
 
 from accounts.models import User
+from profiles.parent_status import normalize_parent_status
+from profiles.legacy_import.horoscope import resolve_padam, resolve_star, star_lookup
+from profiles.legacy_import.normalize import parse_int
 from master.models import (
     Caste,
     City,
+    Complexion,
     Country,
     District,
     Education,
@@ -28,9 +32,27 @@ from master.models import (
 CACHE_PREFIX = "bulk_upload:v2:"
 CACHE_TTL = 60 * 60
 ASYNC_ROW_THRESHOLD = 50
-VALID_COMPLEXIONS = {"Fair", "Wheatish", "Dark", "Very Fair"}
 SPECIAL_MARITALS = {"divorced", "widowed", "separated"}
 MAX_AVAILABLE_VALUES_IN_ERROR = 20
+STAR_LOOKUP = star_lookup()
+
+
+def normalize_gender(raw: str) -> str:
+    """Accept M/F/O or common full words from spreadsheets."""
+    s = (raw or "").strip().upper()
+    if s in {"M", "MALE", "MAN", "BOY"}:
+        return "M"
+    if s in {"F", "FEMALE", "WOMAN", "GIRL"}:
+        return "F"
+    if s in {"O", "OTHER", "OTHERS"}:
+        return "O"
+    return s
+
+
+def _active_complexions() -> set[str]:
+    return set(
+        Complexion.objects.filter(is_active=True).values_list("name", flat=True)
+    )
 
 
 def normalize_phone(raw: str) -> str | None:
@@ -110,7 +132,7 @@ def _resolve_location(country: str, state: str, district: str, city: str):
 def _parse_non_negative_integer_optional(raw: str):
     text = (raw or "").strip()
     if not text:
-        return 0, True
+        return None, True
     try:
         dec = Decimal(text)
     except (InvalidOperation, ValueError):
@@ -165,9 +187,15 @@ def validate_rows(data_rows: list[dict[str, str]]):
         elif dob == "__future__":
             row_err.append({"row": row, "field": "dob", "message": "Date of Birth cannot be in the future"})
 
-        gender = (r.get("gender") or "").strip().upper()
+        gender = normalize_gender(r.get("gender") or "")
         if gender and gender not in {"M", "F", "O"}:
-            row_err.append({"row": row, "field": "gender", "message": "Gender must be M, F, or O"})
+            row_err.append(
+                {
+                    "row": row,
+                    "field": "gender",
+                    "message": "Gender must be M, F, O (or Male/Female/Other)",
+                }
+            )
 
         religion_name = (r.get("religion") or "").strip()
         religion = _resolve_name(Religion, religion_name) if religion_name else None
@@ -176,11 +204,7 @@ def validate_rows(data_rows: list[dict[str, str]]):
                 {
                     "row": row,
                     "field": "religion",
-                    "message": _not_found_with_available_message(
-                        "Religion",
-                        "Religions",
-                        _active_names(Religion),
-                    ),
+                    "message": "Invalid religion",
                 }
             )
 
@@ -203,17 +227,14 @@ def validate_rows(data_rows: list[dict[str, str]]):
                     }
                 )
 
-        mother_tongue = _resolve_name(MotherTongue, r.get("mother_tongue") or "")
-        if (r.get("mother_tongue") or "").strip() and not mother_tongue:
+        mt_raw = (r.get("mother_tongue") or "").strip()
+        mother_tongue = _resolve_name(MotherTongue, mt_raw)
+        if mt_raw and not mother_tongue:
             row_err.append(
                 {
                     "row": row,
                     "field": "mother_tongue",
-                    "message": _not_found_with_available_message(
-                        "Mother Tongue",
-                        "Mother Tongues",
-                        _active_names(MotherTongue),
-                    ),
+                    "message": "Invalid mother_tongue",
                 }
             )
 
@@ -280,9 +301,11 @@ def validate_rows(data_rows: list[dict[str, str]]):
                 row_err.append({"row": row, "field": "weight_kg", "message": "Weight must be numeric"})
 
         complexion = (r.get("complexion") or "").strip()
-        if complexion and complexion not in VALID_COMPLEXIONS:
+        valid_complexions = _active_complexions()
+        if complexion and complexion not in valid_complexions:
+            available = "/".join(sorted(valid_complexions)[:8]) if valid_complexions else "no active complexion configured"
             row_err.append(
-                {"row": row, "field": "complexion", "message": "Complexion must be Fair/Wheatish/Dark/Very Fair"}
+                {"row": row, "field": "complexion", "message": f"Complexion must be one of: {available}"}
             )
 
         about_me = (r.get("about_me") or "").strip()
@@ -337,12 +360,46 @@ def validate_rows(data_rows: list[dict[str, str]]):
                 }
             )
 
+        father_status_norm = normalize_parent_status(r.get("father_status"))
+        if (
+            father_status_norm is None
+            and (r.get("father_status") is not None and str(r.get("father_status")).strip())
+        ):
+            row_err.append(
+                {
+                    "row": row,
+                    "field": "father_status",
+                    "message": "Father's Status must be Alive or Late.",
+                }
+            )
+        mother_status_norm = normalize_parent_status(r.get("mother_status"))
+        if (
+            mother_status_norm is None
+            and (r.get("mother_status") is not None and str(r.get("mother_status")).strip())
+        ):
+            row_err.append(
+                {
+                    "row": row,
+                    "field": "mother_status",
+                    "message": "Mother's Status must be Alive or Late.",
+                }
+            )
+
         c, s, d, ci = _resolve_location(r.get("country"), r.get("state"), r.get("district"), r.get("city"))
+        country_raw = (r.get("country") or "").strip()
+        if country_raw and not c:
+            row_err.append({"row": row, "field": "country", "message": "Invalid country"})
+        state_raw = (r.get("state") or "").strip()
+        if state_raw and country_raw and c and not s:
+            row_err.append({"row": row, "field": "state", "message": "Invalid state"})
 
         highest_education = _resolve_name(Education, r.get("highest_education") or "")
         education_subject = _resolve_name(EducationSubject, r.get("education_subject") or "")
         occupation = _resolve_name(Occupation, r.get("occupation") or "")
         annual_income = _resolve_name(IncomeRange, r.get("annual_income") or "")
+        pr_dasabalance = parse_int(r.get("pr_dasabalance") or "")
+        pr_star, pr_star_warning = resolve_star(r.get("pr_star_text"), STAR_LOOKUP)
+        pr_pada = resolve_padam(r.get("pr_pada_text"))
         if (r.get("highest_education") or "").strip() and not highest_education:
             row_err.append(
                 {
@@ -372,11 +429,7 @@ def validate_rows(data_rows: list[dict[str, str]]):
                 {
                     "row": row,
                     "field": "occupation",
-                    "message": _not_found_with_available_message(
-                        "Occupation",
-                        "Occupations",
-                        _active_names(Occupation),
-                    ),
+                    "message": "Invalid occupation",
                 }
             )
         if (r.get("annual_income") or "").strip() and not annual_income:
@@ -427,15 +480,24 @@ def validate_rows(data_rows: list[dict[str, str]]):
                 "about_me": about_me,
                 "family_type": (r.get("family_type") or "").strip(),
                 "father_name": (r.get("father_name") or "").strip(),
+                "father_status": (father_status_norm or ""),
                 "father_occupation": (r.get("father_occupation") or "").strip(),
                 "mother_name": (r.get("mother_name") or "").strip(),
+                "mother_status": (mother_status_norm or ""),
                 "mother_occupation": (r.get("mother_occupation") or "").strip(),
                 "family_status": (r.get("family_status") or "").strip(),
-                "num_brothers": int(num_brothers or 0),
-                "num_married_brothers": int(num_married_brothers or 0),
-                "num_sisters": int(num_sisters or 0),
-                "num_married_sisters": int(num_married_sisters or 0),
+                "num_brothers": num_brothers,
+                "num_married_brothers": num_married_brothers,
+                "num_sisters": num_sisters,
+                "num_married_sisters": num_married_sisters,
                 "about_family": (r.get("about_family") or "").strip(),
+                "pr_rasi": (r.get("pr_rasi") or "").strip(),
+                "pr_amsa": (r.get("pr_amsa") or "").strip(),
+                "pr_bhav": (r.get("pr_bhav") or "").strip(),
+                "pr_dasabalance": pr_dasabalance or None,
+                "pr_star": pr_star,
+                "pr_pada": pr_pada,
+                "pr_star_warning": pr_star_warning or "",
             }
         )
 

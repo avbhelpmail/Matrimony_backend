@@ -16,7 +16,7 @@ from profiles.serializers import (
     PersonalDetailsUpdateSerializer,
     ReligionDetailsUpdateSerializer,
 )
-from profiles.utils import mark_profile_step_completed
+from profiles.utils import sync_profile_completion_flags
 
 
 def apply_basic_details(user, payload: dict):
@@ -34,11 +34,19 @@ def apply_location(user, payload: dict):
         if vd.get(k) is not None:
             defaults[k] = vd[k]
     UserLocation.objects.update_or_create(user=user, defaults=defaults)
-    mark_profile_step_completed(user, "location")
+    sync_profile_completion_flags(user)
 
 
 def apply_religion(user, payload: dict):
-    ser = ReligionDetailsUpdateSerializer(data=payload, partial=True)
+    class _DummyReq:
+        def __init__(self, req_user):
+            self.user = req_user
+
+    ser = ReligionDetailsUpdateSerializer(
+        data=payload,
+        partial=True,
+        context={'request': _DummyReq(user)},
+    )
     ser.is_valid(raise_exception=True)
     vd = ser.validated_data
     defaults = {"partner_religion_preference": vd.get("partner_religion_preference", "")}
@@ -52,10 +60,14 @@ def apply_religion(user, payload: dict):
         defaults["partner_preference_type"] = vd["partner_preference_type"]
     if "partner_religion_ids" in vd:
         defaults["partner_religion_ids"] = vd["partner_religion_ids"]
-    if "partner_caste_preference" in vd:
-        defaults["partner_caste_preference"] = vd["partner_caste_preference"]
+    if "partner_caste_preferences" in vd:
+        defaults["partner_caste_preferences"] = vd["partner_caste_preferences"]
+    if "partner_age_from" in vd:
+        defaults["partner_age_from"] = vd["partner_age_from"]
+    if "partner_age_to" in vd:
+        defaults["partner_age_to"] = vd["partner_age_to"]
     UserReligion.objects.update_or_create(user=user, defaults=defaults)
-    mark_profile_step_completed(user, "religion")
+    sync_profile_completion_flags(user)
 
 
 def apply_personal(user, payload: dict):
@@ -87,8 +99,14 @@ def apply_personal(user, payload: dict):
         pers.colour = vd["colour"]
     if "blood_group" in vd:
         pers.blood_group = vd["blood_group"]
+    from profiles.serializers import _persist_personal_reason_for_divorce
+    _persist_personal_reason_for_divorce(
+        pers,
+        vd,
+        marital_status_id=vd.get("marital_status"),
+    )
     pers.save()
-    mark_profile_step_completed(user, "personal")
+    sync_profile_completion_flags(user)
 
 
 def apply_family(user, payload: dict):
@@ -98,11 +116,13 @@ def apply_family(user, payload: dict):
     for k in ser.validated_data:
         setattr(fam, k, ser.validated_data[k])
     fam.save()
-    mark_profile_step_completed(user, "family")
+    sync_profile_completion_flags(user)
 
 
 def apply_education(user, payload: dict):
-    ser = EducationDetailsUpdateSerializer(data=payload, partial=True)
+    ser = EducationDetailsUpdateSerializer(
+        data=payload, partial=True, context={'user': user}
+    )
     ser.is_valid(raise_exception=True)
     vd = ser.validated_data
     edu, _ = UserEducation.objects.get_or_create(user=user, defaults={})
@@ -117,7 +137,7 @@ def apply_education(user, payload: dict):
     if vd.get("annual_income_id") is not None:
         edu.annual_income_id = vd["annual_income_id"]
     edu.save()
-    mark_profile_step_completed(user, "education")
+    sync_profile_completion_flags(user)
 
 
 def apply_about(user, payload: dict):
@@ -129,7 +149,7 @@ def apply_about(user, payload: dict):
     if "about_me" in ser.validated_data:
         profile.about_me = ser.validated_data["about_me"]
     profile.save(update_fields=["about_me", "updated_at"])
-    mark_profile_step_completed(user, "about")
+    sync_profile_completion_flags(user)
 
 
 SECTION_HANDLERS = {

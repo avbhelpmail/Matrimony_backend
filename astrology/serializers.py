@@ -1,51 +1,137 @@
 from rest_framework import serializers
 
-from .models import AstrologyPdfCredit, Horoscope
-from .services.utils import enrich_grahanila_planets
+from .charts import (
+    build_horoscope_charts,
+    dasa_lord,
+    format_dasa_balance,
+    lagnam_name,
+    moon_rasi_name,
+    star_name,
+)
+from .models import AstrologyPdfCredit, HoroscopeProfile
 
 
-class HoroscopeSerializer(serializers.ModelSerializer):
+class HoroscopeProfileSerializer(serializers.ModelSerializer):
+    pr_dob = serializers.DateField(format='%d-%m-%Y', read_only=True)
+    star_display = serializers.SerializerMethodField()
+    dasa_display = serializers.SerializerMethodField()
+    lagnam_display = serializers.SerializerMethodField()
+    rasi_display = serializers.SerializerMethodField()
+    dasa_lord = serializers.SerializerMethodField()
+    charts = serializers.SerializerMethodField()
+
     class Meta:
-        model = Horoscope
+        model = HoroscopeProfile
         fields = [
-            'profile',
-            'date_of_birth',
-            'time_of_birth',
-            'place_of_birth',
-            'latitude',
-            'longitude',
-            'lagna',
-            'rasi',
-            'nakshatra',
+            'id',
+            'pr_name',
+            'pr_dob',
+            'pr_tob',
+            'pr_lat',
+            'pr_lon',
+            'pr_tz',
+            'pr_rasi',
+            'pr_amsa',
+            'pr_bhav',
+            'pr_star',
+            'pr_pada',
+            'pr_dasabalance',
+            'lagnam',
+            'rasi_sign',
+            'star_name',
             'nakshatra_pada',
             'gana',
             'yoni',
-            'nadi',
             'rajju',
-            'grahanila',
+            'is_calculated',
+            'calculated_at',
             'created_at',
             'updated_at',
+            'star_display',
+            'dasa_display',
+            'lagnam_display',
+            'rasi_display',
+            'dasa_lord',
+            'charts',
+        ]
+        read_only_fields = [f for f in fields if f != 'pr_dob']
+
+    def get_star_display(self, obj):
+        return obj.star_name or star_name(obj.pr_star)
+
+    def get_dasa_display(self, obj):
+        return format_dasa_balance(obj.pr_dasabalance).get('balance_text', '')
+
+    def get_lagnam_display(self, obj):
+        return obj.lagnam or lagnam_name(obj.pr_rasi)
+
+    def get_rasi_display(self, obj):
+        return obj.rasi_sign or moon_rasi_name(obj.pr_rasi)
+
+    def get_dasa_lord(self, obj):
+        return dasa_lord(obj.pr_star)
+
+    def get_charts(self, obj):
+        return build_horoscope_charts(obj)
+
+
+class HoroscopeProfilePublicSerializer(serializers.ModelSerializer):
+    """Member-visible horoscope summary (no exact birth coordinates or clock time)."""
+
+    star_display = serializers.SerializerMethodField()
+    dasa_display = serializers.SerializerMethodField()
+    lagnam_display = serializers.SerializerMethodField()
+    rasi_display = serializers.SerializerMethodField()
+    dasa_lord = serializers.SerializerMethodField()
+    charts = serializers.SerializerMethodField()
+
+    class Meta:
+        model = HoroscopeProfile
+        fields = [
+            'pr_rasi',
+            'pr_star',
+            'pr_pada',
+            'pr_dasabalance',
+            'lagnam',
+            'rasi_sign',
+            'star_name',
+            'nakshatra_pada',
+            'gana',
+            'yoni',
+            'rajju',
+            'is_calculated',
+            'calculated_at',
+            'star_display',
+            'dasa_display',
+            'lagnam_display',
+            'rasi_display',
+            'dasa_lord',
+            'charts',
         ]
         read_only_fields = fields
 
-    def to_representation(self, instance):
-        data = super().to_representation(instance)
-        g = data.get('grahanila')
-        if g:
-            data['grahanila'] = enrich_grahanila_planets(g)
-        return data
+    def get_star_display(self, obj):
+        return obj.star_name or star_name(obj.pr_star)
 
+    def get_dasa_display(self, obj):
+        return format_dasa_balance(obj.pr_dasabalance).get('balance_text', '')
 
-class HoroscopeGenerateRequestSerializer(serializers.Serializer):
-    matri_id = serializers.CharField(max_length=20, trim_whitespace=True)
-    partner_matri_id = serializers.CharField(
-        max_length=20, required=False, allow_blank=True, trim_whitespace=True
-    )
+    def get_lagnam_display(self, obj):
+        return obj.lagnam or lagnam_name(obj.pr_rasi)
+
+    def get_rasi_display(self, obj):
+        return obj.rasi_sign or moon_rasi_name(obj.pr_rasi)
+
+    def get_dasa_lord(self, obj):
+        return dasa_lord(obj.pr_star)
+
+    def get_charts(self, obj):
+        return build_horoscope_charts(obj)
 
 
 class PoruthamCheckRequestSerializer(serializers.Serializer):
-    bride_id = serializers.IntegerField(min_value=1)
-    groom_id = serializers.IntegerField(min_value=1)
+    matri_id = serializers.CharField(max_length=20, trim_whitespace=True)
+    partner_matri_id = serializers.CharField(max_length=20, trim_whitespace=True)
 
 
 class PoruthamResultSerializer(serializers.Serializer):
@@ -54,16 +140,6 @@ class PoruthamResultSerializer(serializers.Serializer):
     score = serializers.FloatField()
     max_score = serializers.FloatField()
     result = serializers.CharField()
-
-
-class BirthDetailCandidateSerializer(serializers.Serializer):
-    """Read-only row for profiles eligible for horoscope (UserProfile + stored_horoscope_exists annotate)."""
-
-    profile_id = serializers.IntegerField(source='pk')
-    matri_id = serializers.CharField(source='user.matri_id', allow_null=True)
-    name = serializers.CharField(source='user.name', allow_blank=True)
-    gender = serializers.CharField(source='user.gender', allow_blank=True)
-    has_horoscope = serializers.BooleanField(source='stored_horoscope_exists')
 
 
 class AstrologyPdfOrderSerializer(serializers.Serializer):

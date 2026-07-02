@@ -5,6 +5,8 @@ from django.db import models
 from django.conf import settings
 from core.models import TimeStampedModel
 
+from core.watermark import watermark_model_images
+
 __all__ = [
     'UserProfile',
     'UserLocation',
@@ -43,6 +45,13 @@ class UserProfile(TimeStampedModel):
     horoscope_data = models.JSONField(default=dict, blank=True)
     time_of_birth = models.TimeField(null=True, blank=True)
     place_of_birth = models.CharField(max_length=255, blank=True)
+    birth_latitude = models.FloatField(null=True, blank=True)
+    birth_longitude = models.FloatField(null=True, blank=True)
+    birth_timezone = models.FloatField(
+        null=True,
+        blank=True,
+        help_text='UTC offset in hours used for horoscope generation (e.g. 5.5 for IST).',
+    )
 
     class Meta:
         db_table = 'profiles_user_profile'
@@ -105,16 +114,11 @@ class UserReligion(TimeStampedModel):
         default=PARTNER_PREFERENCE_ALL, blank=True
     )
     partner_religion_ids = models.JSONField(default=list, blank=True)  # list of Religion IDs when type is specific_religions
-    PARTNER_CASTE_ANY = 'any'
-    PARTNER_CASTE_OWN = 'own_caste_only'
-    PARTNER_CASTE_CHOICES = [
-        (PARTNER_CASTE_ANY, 'Any'),
-        (PARTNER_CASTE_OWN, 'Own caste only'),
-    ]
-    partner_caste_preference = models.CharField(
-        max_length=20, choices=PARTNER_CASTE_CHOICES,
-        default=PARTNER_CASTE_ANY, blank=True
-    )
+    partner_age_from = models.PositiveSmallIntegerField(null=True, blank=True)
+    partner_age_to = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Per-religion caste selection for partner preference:
+    # { "<religion_id>": [<caste_id>, ...], ... }
+    partner_caste_preferences = models.JSONField(default=dict, blank=True)
     gothram = models.CharField(max_length=150, blank=True)
 
     class Meta:
@@ -141,6 +145,7 @@ class UserPersonal(TimeStampedModel):
     blood_group = models.CharField(max_length=10, blank=True)
     number_of_children = models.PositiveSmallIntegerField(default=0, db_column='children_count')
     children_living_with = models.CharField(max_length=200, blank=True)
+    reason_for_divorce = models.CharField(max_length=255, blank=True)
 
     class Meta:
         db_table = 'profiles_user_personal'
@@ -150,20 +155,37 @@ class UserPersonal(TimeStampedModel):
 
 
 class UserFamily(TimeStampedModel):
+    class ParentStatus(models.TextChoices):
+        ALIVE = 'Alive', 'Alive'
+        LATE = 'Late', 'Late'
+
     user = models.OneToOneField(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='user_family'
     )
     father_name = models.CharField(max_length=150, blank=True)
+    father_status = models.CharField(
+        max_length=20, choices=ParentStatus.choices, blank=True, default=''
+    )
     father_occupation = models.CharField(max_length=150, blank=True)
     mother_name = models.CharField(max_length=150, blank=True)
+    mother_status = models.CharField(
+        max_length=20, choices=ParentStatus.choices, blank=True, default=''
+    )
     mother_occupation = models.CharField(max_length=150, blank=True)
-    brothers = models.PositiveSmallIntegerField(default=0)
-    married_brothers = models.PositiveSmallIntegerField(default=0)
-    sisters = models.PositiveSmallIntegerField(default=0)
-    married_sisters = models.PositiveSmallIntegerField(default=0)
+    brothers = models.PositiveSmallIntegerField(null=True, blank=True, default=None)
+    married_brothers = models.PositiveSmallIntegerField(null=True, blank=True, default=None)
+    sisters = models.PositiveSmallIntegerField(null=True, blank=True, default=None)
+    married_sisters = models.PositiveSmallIntegerField(null=True, blank=True, default=None)
+    brother_occupation = models.CharField(max_length=150, blank=True)
+    sister_occupation = models.CharField(max_length=150, blank=True)
     about_family = models.TextField(blank=True)
     family_type = models.CharField(max_length=100, blank=True)
     family_status = models.CharField(max_length=100, blank=True)
+    family_values = models.CharField(max_length=50, blank=True)
+    native_place = models.CharField(max_length=200, blank=True)
+    family_location = models.CharField(max_length=200, blank=True)
+    family_contact = models.CharField(max_length=20, blank=True)
+    family_contact_2 = models.CharField(max_length=20, blank=True)
 
     class Meta:
         db_table = 'profiles_user_family'
@@ -218,3 +240,11 @@ class UserPhotos(TimeStampedModel):
 
     def __str__(self):
         return f'Photos of {self.user.matri_id}'
+
+    def save(self, *args, **kwargs):
+        watermark_model_images(
+            self,
+            watermark_path=settings.BASE_DIR / 'WhatsApp Image 2026-04-24 at 4.40.09 PM.png',
+            exclude_fields=('aadhaar_front', 'aadhaar_back'),
+        )
+        super().save(*args, **kwargs)

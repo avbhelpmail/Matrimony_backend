@@ -2,13 +2,24 @@
 MATRIMONY BACKEND - API DOCUMENTATION (Aiswarya Matrimony)
 ================================================================================
 Base URL: /api/v1
-Auth Base: /api/v1/auth/
+Auth Base: /api/v1/auth/  (endpoints: register, resend-otp, verify-otp, register|verify mobile, register|verify email, login, token/refresh, logout, password reset|confirm)
 Admin Auth Base: /api/v1/admin/auth/
-Admin Profiles (profile admin): /api/v1/admin/profiles/  (staff assigned list: /api/v1/staff/profiles/)
-Admin Subscriptions: /api/v1/admin/subscriptions/ | Admin Commissions: /api/v1/admin/commissions/ | Branch Manager Commissions (approval): /api/v1/branch/commissions/ | Branch Manager My Commissions: /api/v1/branch/my-commissions/ | Branch Manager My Profiles: /api/v1/branch/my-profiles/ | Admin Payroll: /api/v1/admin/payroll/ | Branch Manager Payroll: /api/v1/branch/payroll/ | Admin Enquiries: /api/v1/admin/enquiries/ | Branch Manager Enquiries: /api/v1/branch/enquiries/
+Admin Profiles: /api/v1/admin/profiles/ | Staff My Profiles UI: /api/v1/staff/profiles/ (admin_panel.staff_profiles)
+Staff Panel Dashboard: /api/v1/staff/dashboard/
+Staff My Commissions: /api/v1/staff/commissions/ | Staff My Salary: /api/v1/staff/salary/ | Staff Cash & Digital Payments: /api/v1/staff/payments/ (admin_panel.staff_payments)
+Admin Subscriptions: /api/v1/admin/subscriptions/ | Staff Subscriptions: /api/v1/staff/subscriptions/ (admin_panel.staff_subscriptions) | Admin Commissions: /api/v1/admin/commissions/ | Branch Manager Commissions (approval): /api/v1/branch/commissions/ | Branch Manager My Commissions: /api/v1/branch/my-commissions/ | Branch Manager My Profiles: /api/v1/branch/my-profiles/ | Admin Payroll: /api/v1/admin/payroll/ | Branch Manager Payroll: /api/v1/branch/payroll/ | Legacy staff payroll list: /api/v1/staff/payroll/ | Admin Enquiries: /api/v1/admin/enquiries/ | Staff Enquiries: /api/v1/staff/enquiries/ | Branch Manager Enquiries: /api/v1/branch/enquiries/
 Profile Base: /api/v1/profile/
 Master Base: /api/v1/master/
 Astrology Base: /api/v1/astrology/  (detailed doc in horoscope_apidoc.txt)
+  Member: GET horoscope/me/ | GET horoscope/<user_uuid>/ (plan) | PATCH birth-coordinates/ | POST porutham/ (plan+quota)
+  | POST pdf/order/ | POST pdf/verify/ | GET pdf/jathakam/ | GET pdf/thalakuri/ (503 JSON until PDFs rebuilt for EXE data)
+  Horoscope rows are HoroscopeProfile (Windows EXE writes pr_rasi/pr_star/... to MySQL); no server generate/chart JSON/PNG/match-report.
+Horoscope Management (Admin JWT, same paths under each base; data scoped by role):
+  Admin: /api/v1/admin/horoscope/  |  Staff: /api/v1/staff/horoscope/  |  Branch Manager: /api/v1/branch/horoscope/
+  Endpoints: GET summary/  |  GET records/?search=&branch_id=&page=&page_size= (jathagam: calculated|pending|awaiting_exe)
+  |  GET records/by-matri/<matri_id>/  |  GET records/<user_uuid>/  |  POST porutham/ (body: bride_profile_id, groom_profile_id; no plan quota)
+  |  POST sync/ (fills derived fields for in-scope pending rows; -> {processed, errors})  |  GET jathakam-pdfs/
+  Panel uses HoroscopeProfile + VB porutham; regenerate route removed (EXE + management commands / POST sync/ instead).
 
 --- Authentication ---
 All authenticated endpoints require header: Authorization: Bearer <access_token>
@@ -28,13 +39,18 @@ JWT: Access token 15 min (RS256 when keys set), Refresh token 30 days (optional 
 ----------------------------------------
 1. AUTHENTICATION (/api/v1/auth/)
 ----------------------------------------
+  Order of typical flows:
+    - New signup: POST register/ → POST verify-otp/
+    - Existing user login (mobile): POST register/mobile/ OR POST resend-otp/ (E164) → POST verify/mobile/ OR POST login/
+  Error shape: Most views use { "success": false, "error": { "code": <http status>, "message": "..." } }.
+  Validation errors (400) may use the global exception handler: error.message (summary) + error.details (field errors).
 
 --- New registration flow (recommended) ---
 
 POST /api/v1/auth/register/
   Auth: None
-  Description: Register new user with name, phone, email, dob, gender. Email and phone must be unique (among verified users). If user exists with same phone but not yet verified, resend OTP and update details (no duplicate user). Generates matri_id and sends OTP.
-  Rate limit: OTP rate limit applies (max 5 OTP requests per 10 minutes per phone/email).
+  Description: Start registration with name, phone, email, dob, gender. Stores pending data in cache until OTP is verified; no User row is created until POST verify-otp/ succeeds. matri_id is returned only after verify-otp/. Email and phone must be unique among verified users. If the same phone was used for an incomplete signup, pending data is replaced and a new OTP is sent.
+  Rate limit: OTP rate limit applies (max 5 OTP requests per 10 minutes per identifier phone:{E164}; settings OTP_RATE_LIMIT_*).
   Body (JSON):
     {
       "name": "string (required)",
@@ -52,24 +68,31 @@ POST /api/v1/auth/register/
       - Must be unique: if a user already exists with this phone and is_registered (mobile_verified=True), returns 400 "Phone number already registered".
       - If user exists with this phone but not verified, OTP is resent and profile updated (no duplicate).
     email:
-      - Required. Validated with Django's validate_email.
-      - Must be unique: if a user already exists with this email and is_registered (mobile_verified=True), returns 400 "Email already registered".
-      - Invalid format returns 400 "Invalid email address".
+      - Optional. If provided, validated with Django's validate_email; invalid format → "Invalid email address".
+      - Must be unique among verified users: if another user has this email and mobile_verified=True, returns 400 "Email already registered".
+      - If another unverified/pending registration holds this email on a different phone, returns 400 "Email already registered".
     dob:
-      - Required. Format DD-MM-YYYY or DD/MM/YYYY (e.g. 16-12-1990). Stored as date.
-      - Must not be in the future. Invalid format returns 400.
+      - Required. Allowed formats only: DD-MM-YYYY or DD/MM/YYYY (e.g. 16-12-1990 or 16/12/1990). Stored as date.
+      - Calendar validation: invalid days (e.g. 31-02-2020) and non-leap 29 Feb rejected.
+      - Must not be in the future ("DOB cannot be in the future").
+      - Minimum realistic DOB: 1920-01-01 ("Date of birth is not realistic." for earlier dates).
+      - Age: male (M) minimum 21 years; female (F) and other (O) minimum 18 years; maximum 80 years for all.
+      - Example messages: "Invalid date format. Use DD-MM-YYYY or DD/MM/YYYY", "Minimum age for male is 21 years",
+        "Minimum age for female is 18 years", "Minimum age is 18 years", "Maximum age allowed is 80 years",
+        "Invalid date. Check day, month, and year (including leap years)."
 
   Success response 200:
     {
       "success": true,
-      "message": "Registration successful. OTP has been sent to your phone number. Please verify to continue.",
+      "message": "OTP has been sent to your phone number. Verify to create your account.",
       "data": {
-        "matri_id": "AM100002",
         "phone_number": "+919496954772",
         "otp_sent": true,
-        "otp": "123456 (dev-only; returned only when DEBUG=true)"
+        "registration_pending": true,
+        "otp": "(only when DEBUG=true; omitted in production)"
       }
     }
+    Note: matri_id is not returned here; it appears in POST verify-otp/ after successful verification.
 
   Error response 400:
     {
@@ -85,14 +108,40 @@ POST /api/v1/auth/register/
 
 ---
 
+POST /api/v1/auth/resend-otp/
+  Auth: None
+  Description: Send a new 6-digit OTP for an E164 mobile (rate-limited). No 404: always sends OTP for valid
+    phone when under rate limit. OTP key routing:
+      - mobile_verified user -> mobile:{E164} (verify with POST verify/mobile/ or POST login/)
+      - else -> phone:{E164} (verify with POST verify-otp/ after POST register/ has stored pending data)
+    If there is no Redis pending registration yet, OTP still sends; user must call POST register/ to
+    store profile data before verify-otp/ can create the account.
+  Body (JSON):
+    { "phone_number": "string (required; validated to E164, e.g. +919876543210)" }
+  Rate limit: max 5 requests per 10 minutes per phone (separate Redis bucket resend_otp:{E164}; settings OTP_RATE_LIMIT_*).
+  OTP: New 6-digit code; expiry from settings (default OTP_EXPIRY_MINUTES, e.g. 5 minutes).
+  Response 200:
+    {
+      "success": true,
+      "message": "OTP has been sent to your phone number.",
+      "data": { "phone_number": "+91...", "otp_sent": true, "otp": "(only when DEBUG=true)" }
+    }
+  Error 429: { "success": false, "error": { "code": 429, "message": "Too many OTP requests. Try again after <n> minutes." } }
+  Validation 400: Invalid/missing phone (phonenumbers validation) via exception handler.
+
+---
+
 POST /api/v1/auth/verify-otp/
   Auth: None
-  Description: Verify OTP sent to phone. Returns tokens, multi-step profile completion status, and all previously saved profile data in detail.
+  Description: Verify OTP from POST register/ (identifier phone:{normalized_mobile}). Creates the User on first success
+    when pending registration exists; otherwise activates existing user. Returns tokens and full profile payload.
   Body (JSON):
     {
-      "phone_number": "string (required)",
+      "phone_number": "string (required unless mobile is sent)",
+      "mobile": "string (optional alias for phone_number)",
       "otp": "string (required, 6 digits)"
     }
+  Note: Phone is normalized to E164 when possible (same as register). OTP must match the latest code for phone:{E164}.
   Response 200:
     {
       "success": true,
@@ -102,6 +151,7 @@ POST /api/v1/auth/verify-otp/
         "matri_id": "AM100001",
         "is_registered": true,
         "is_registration_profile_completed": false,
+        "profile_preferences": false,
         "profile_status": "incomplete",
         "profile_steps": {
           "location": false,
@@ -134,14 +184,17 @@ POST /api/v1/auth/verify-otp/
     matri_id           — Unique profile ID (e.g. AM100001)
     is_registered      — Always true on successful verify
     is_registration_profile_completed — True when user has called POST /profile/complete/
+    profile_preferences — True when partner matching preference is meaningfully set (age range, own_religion_only,
+      specific_religions with religion ids, or non-empty partner_caste_preferences). False for untouched default
+      open_to_all with no ages and no narrowing.
     profile_status     — "completed" if all 7 steps done, else "incomplete"
     profile_steps      — Per-step completion: location, religion, personal, family, education, about, photos
     profile_completion_percentage — 0–100 (completed_steps / 7 * 100)
     next_step          — First incomplete step name, or null if all complete
     profile            — Full saved profile (same structure as GET /api/v1/profile/): basic_details, photos, religion_details, personal_details, location_details, family_details, education_details, about_me
   (Refresh token may also be set in HTTP-only cookie when JWT_REFRESH_COOKIE_NAME is set.)
-  Error 400: Invalid OTP, user not found, or account not active.
-  Error 403: Account blocked by admin — { "success": false, "error": { "code": 403, "message": "Your account has been blocked." } } (User.is_blocked=true).
+  Error 400: Invalid/expired OTP, missing phone, or "Registration session expired or invalid..." (no pending registration and no user).
+  Error 403: Account blocked — { "success": false, "error": { "code": 403, "message": "Your account has been blocked." } } (User.is_blocked=true).
 
 ---
 
@@ -149,14 +202,19 @@ POST /api/v1/auth/verify-otp/
 
 POST /api/v1/auth/register/mobile/
   Auth: None
-  Use: Send OTP to mobile (register or login).
+  Use: Request login OTP for an existing mobile_verified user (raw mobile string as stored/submitted, max 20 chars; should match User.mobile).
   Body (JSON): { "mobile": "string (required, max 20 chars)" }
-  Response 200: { "success": true, "message": "OTP sent to mobile", "data": { "mobile": "<mobile>" } }
+  Error 404: No verified account for that mobile — { "success": false, "error": { "code": 404, "message": "No registered account found with this mobile number. Please register first." } }
+  Response 200:
+    { "success": true, "message": "OTP sent to mobile", "data": { "mobile": "<mobile>", "otp": "(DEBUG=true only)" } }
+  Note: No separate rate limit in code for this path; use resend-otp/ for E164 + dedicated resend rate limit.
 
 POST /api/v1/auth/verify/mobile/
   Auth: None
+  Description: Verify OTP sent via register/mobile/, resend-otp/, or register/ (tries identifiers mobile:{mobile} then phone:{mobile}).
   Body (JSON): { "mobile": "string", "otp": "string (6 digits)", "referral_code": "string (optional)" }
-  Response 200: { "success": true, "data": { "user": {...}, "tokens": { "access", "refresh" } } }
+  Response 200: Same shape as POST verify-otp/ — { "success": true, "data": { access_token, refresh_token, matri_id, profile_*, profile, ... } }
+    (via get_verify_otp_response_data). Refresh cookie set when JWT_REFRESH_COOKIE_NAME is configured.
 
 POST /api/v1/auth/register/email/
   Auth: None
@@ -170,8 +228,9 @@ POST /api/v1/auth/verify/email/
 
 POST /api/v1/auth/login/
   Auth: None
+  Description: Mobile + OTP login using identifier mobile:{mobile} (request OTP first via register/mobile/ or resend-otp/).
   Body (JSON): { "mobile": "string", "otp": "string (6 digits)" }
-  Response 200: { "success": true, "data": { "user": {...}, "tokens": { "access", "refresh" } } }
+  Response 200: { "success": true, "data": { "user": { "id", "email", "mobile", "role" }, "tokens": { "access", "refresh" } } }
 
 POST /api/v1/auth/token/refresh/
   Auth: None (refresh token in body or in HTTP-only cookie)
@@ -180,13 +239,15 @@ POST /api/v1/auth/token/refresh/
 
 POST /api/v1/auth/logout/
   Auth: Required (JWT)
-  Body (JSON): { "refresh_token": "string (optional, to blacklist)" }
+  Body (JSON): { "refresh": "string (optional; if provided and blacklist enabled, refresh token is blacklisted)" }
+  Side effects: Sets user.tokens_invalid_before (invalidates existing access tokens); optionally blacklists submitted refresh; marks user offline (last_seen).
   Response 200: { "success": true, "message": "Logged out successfully." }
 
 POST /api/v1/auth/password/reset/
   Auth: None
-  Body (JSON): { "email": "optional", "mobile": "optional" }
-  Response 200: { "success": true, "message": "OTP sent for password reset." }
+  Body (JSON): { "email": "optional", "mobile": "optional" } (at least one required)
+  Response 200: If user found: { "success": true, "message": "OTP sent for password reset.", "data": { "email" or "mobile": "<sent-to>" } }
+    If no user: { "success": true, "message": "If an account exists, you will receive OTP." } (same status 200; no enumeration).
 
 POST /api/v1/auth/password/confirm/
   Auth: None
@@ -396,10 +457,12 @@ Pagination defaults:
 GET /api/v1/admin/dashboard/summary/
   Auth: Required (Admin JWT)
   Description:
-    - Staff role: returns staff-scoped dashboard KPI stats.
+    - Staff role: legacy flat KPI payload (still returned for backward compatibility). Prefer the Staff Panel
+      dashboard endpoints in section 1b-a: GET /api/v1/staff/dashboard/summary/ (nested KPIs, staff_name, branch;
+      no revenue field on that route).
     - Admin/Branch Manager: returns existing global dashboard KPI stats.
 
-  Staff Response 200:
+  Staff Response 200 (legacy — same URL /api/v1/admin/dashboard/summary/):
     {
       "success": true,
       "data": {
@@ -415,6 +478,7 @@ GET /api/v1/admin/dashboard/summary/
         }
       }
     }
+  Staff errors (legacy URL): 400 if OneToOne staff_profile missing on AdminUser — "Staff profile not found."
 
   Admin/Branch Manager Response 200:
     {
@@ -528,6 +592,98 @@ GET /api/v1/admin/dashboard/branch-performance/
         ]
       }
     }
+
+================================================================================
+1b-a. STAFF DASHBOARD APIs (/api/v1/staff/dashboard/)
+================================================================================
+Role: staff only. Uses Admin panel JWT (same as /api/v1/admin/auth/verify-otp/).
+Header: Authorization: Bearer <access_token>
+
+All endpoints: GET only. No query parameters. No request body.
+
+Purpose: Staff Panel home ("Staff Dashboard") — KPI cards and recent activity scoped exclusively to the
+logged-in staff member (no other staff data).
+
+Error 401: Missing or invalid JWT — same as other Admin JWT endpoints (see top of file).
+
+----------------------------------------------------------------------------
+GET /api/v1/staff/dashboard/summary/
+  Auth: Required (Admin JWT; role must be staff)
+  Body: none
+
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "staff_name": "Anitha Lakshmi",
+        "branch": "Chennai Central",
+        "my_profiles": {
+          "count": 184,
+          "growth": 6,
+          "growth_pct": "+6"
+        },
+        "subscriptions_this_month": {
+          "count": 12,
+          "growth": 3,
+          "growth_pct": "+3"
+        },
+        "commission_earned": {
+          "amount": 14400,
+          "growth_pct": "+18%"
+        }
+      }
+    }
+
+  data.staff_name — StaffProfile.name (page subtitle: "Welcome back, {staff_name}").
+  data.branch — StaffProfile.branch.name (admin_panel Branch).
+  data.my_profiles.count — total profiles assigned to this staff (CustomerStaffAssignment).
+  data.my_profiles.growth — delta: (assignments created this calendar month) minus (assignments created previous calendar month).
+  data.my_profiles.growth_pct — string label for that delta (e.g. "+6", "-2" if negative).
+  data.subscriptions_this_month.count — successful plan_purchase transactions this month for users assigned to this staff.
+  data.subscriptions_this_month.growth / growth_pct — month-over-month change in that count (same string convention as profiles).
+  data.commission_earned.amount — integer (rupees): sum of commission_amt for status approved|paid with created_at in current month.
+  data.commission_earned.growth_pct — vs previous month same sum, rounded percent with sign (e.g. "+18%"; if prior month 0 and current > 0, +100%; both 0 → "+0%").
+
+  Error 403 — not staff role:
+    { "success": false, "error": { "code": 403, "message": "Access denied. Staff token required." } }
+
+  Error 403 — AdminUser.is_active is false, or StaffProfile exists but is_active is false:
+    { "success": false, "error": { "code": 403, "message": "Your account has been deactivated. Contact admin." } }
+
+  Error 400 — no StaffProfile for this user (admin_user link and legacy mobile match both fail):
+    { "success": false, "error": { "code": 400, "message": "Staff profile not configured. Contact admin." } }
+
+----------------------------------------------------------------------------
+GET /api/v1/staff/dashboard/recent-activity/
+  Auth: Required (Admin JWT; role must be staff)
+  Body: none
+
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "items": [
+          {
+            "id": 42,
+            "timestamp": "25-03-2026 14:30",
+            "actor_name": "Anitha Lakshmi",
+            "actor_role": "staff",
+            "action": "profile_verify",
+            "action_display": "Profile Verified",
+            "resource": "profile:AM100001",
+            "details": "Profile verification set to True.",
+            "ip_address": "192.168.1.1"
+          }
+        ]
+      }
+    }
+
+  data.items — at most 5 AuditLog rows, newest first; actor = logged-in AdminUser only.
+  timestamp — DD-MM-YYYY HH:MM (from serializer).
+  action — machine code (e.g. profile_verify, commission_create); action_display — human-readable label.
+  ip_address — may be null.
+
+  Same error envelope and codes as GET /api/v1/staff/dashboard/summary/ (403 / 400 as above).
 
 ---
 
@@ -945,15 +1101,17 @@ Template columns (exact order):
   26) About Me (optional, max 500 chars)
   27) Family Type (optional)
   28) Father's Name (optional)
-  29) Father's Occupation (optional)
-  30) Mother's Name (optional)
-  31) Mother's Occupation (optional)
-  32) Family Status (optional)
-  33) Number of Brothers (integer >= 0) (optional)
-  34) Number of Married Brothers (integer >= 0) (optional)
-  35) Number of Sisters (integer >= 0) (optional)
-  36) Number of Married Sisters (integer >= 0) (optional)
-  37) About My Family (optional)
+  29) Father's Status (optional: Alive or Late)
+  30) Father's Occupation (optional)
+  31) Mother's Name (optional)
+  32) Mother's Status (optional: Alive or Late)
+  33) Mother's Occupation (optional)
+  34) Family Status (optional)
+  35) Number of Brothers (integer >= 0) (optional)
+  36) Number of Married Brothers (integer >= 0) (optional)
+  37) Number of Sisters (integer >= 0) (optional)
+  38) Number of Married Sisters (integer >= 0) (optional)
+  39) About My Family (optional)
 
 Validation rules (errors format: { row, field, message }):
   - Name: required
@@ -972,6 +1130,7 @@ Validation rules (errors format: { row, field, message }):
   - Number of Married Brothers must be integer >= 0 if provided
   - Number of Sisters must be integer >= 0 if provided
   - Number of Married Sisters must be integer >= 0 if provided
+  - Father's Status / Mother's Status: if provided, must be Alive or Late (case-insensitive)
   - Numeric family field error message: "Must be a non-negative integer." (row comes from errors[].row)
   - All new family fields are optional (no dependency rules)
 
@@ -1134,6 +1293,8 @@ Role access:
     within branch; cannot create in another branch.
   - Staff: only enquiries assigned to them; create (defaults branch from staff profile if set, assigned_to=self);
     move/add note on own assignments only. Cannot assign staff.
+  - Staff panel (recommended): scoped list/summary/detail/move/notes under GET/POST/PATCH /api/v1/staff/enquiries/
+    (see section 1d-c-staff); behaviour matches staff rules above with staff-specific validation messages and 404 text.
 
 Model: Enquiry
   - name (CharField), phone (CharField, 10 digits stored), email (optional)
@@ -1268,6 +1429,124 @@ POST /api/v1/admin/enquiries/{id}/notes/
       "message": "Note added successfully.",
       "data": { "id": 10, "text": "...", "created_at": "..." }
     }
+
+---
+
+1d-c-staff. STAFF ENQUIRIES (/api/v1/staff/enquiries/)
+================================================================================
+Header: Authorization: Bearer <access_token> (Admin JWT, staff role only)
+
+Access control (admin_panel.staff_enquiries):
+  - Same Enquiry / EnquiryNote models as /api/v1/admin/enquiries/.
+  - Staff see only enquiries where assigned_to = the authenticated AdminUser.
+  - Staff may: list (filtered), summary, detail with notes, create (always assigned to self), move status, add notes.
+  - Staff may not: delete enquiries; reassign to another staff (no assign endpoint; see 403 below).
+
+Prerequisites (same checks as /api/v1/staff/dashboard/):
+  - Role must be staff; otherwise 403 "Access denied. Staff token required."
+  - Active AdminUser; staff profile must exist and be active, or 400/403 as documented on dashboard.
+
+Validation / error messages (400 unless noted):
+  - Name is required.
+  - Phone number is required. / Enter a valid 10-digit phone number.
+  - source is required. (missing source field on create)
+  - Invalid source. Must be: website, walk-in, phone, whatsapp, email.
+  - Invalid status. Must be: contacted, interested, converted, or lost. (PATCH move)
+  - Cannot revert a converted or lost enquiry.
+  - Note text is required.
+  - Reassigning enquiries requires Branch Manager or Admin role. (403 — e.g. assigned_to in POST body, or assigned_to key on PATCH move)
+  - Access denied. Cannot create enquiry in another branch. (403 — branch in body does not match staff’s StaffProfile.branch)
+  - Enquiry not found or not assigned to you. (404 — id not found or not assigned to caller)
+
+Query params (GET list):
+  - search — name, phone, email (icontains)
+  - status — new | contacted | interested | converted | lost
+  - source — website | walk-in | phone | whatsapp | email
+  - page, page_size — pagination (default page_size=20, max 100; StandardPagination)
+
+----------------------------------------------------------------------------
+GET /api/v1/staff/enquiries/summary/
+  Auth: Required (Admin JWT), role: staff
+  Description: Pipeline counts for leads assigned to the caller only.
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "total": 5,
+        "pipeline": {
+          "new": 2,
+          "contacted": 1,
+          "interested": 1,
+          "converted": 1,
+          "lost": 0
+        }
+      }
+    }
+
+----------------------------------------------------------------------------
+GET /api/v1/staff/enquiries/
+  Auth: Required (Admin JWT), role: staff
+  Description: Paginated list of enquiries assigned to the caller.
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "count": 10,
+        "next": "url|null",
+        "previous": "url|null",
+        "results": [ { ...EnquirySerializer fields (same shape as admin list rows)... } ]
+      }
+    }
+  Error 400: invalid status filter / invalid source filter (same pattern as branch list).
+
+----------------------------------------------------------------------------
+POST /api/v1/staff/enquiries/
+  Auth: Required (Admin JWT), role: staff
+  Description: Create enquiry; assigned_to is always set to the caller. Optional branch defaults from StaffProfile.branch when omitted; if branch is sent, it must match the staff member’s branch.
+  Body (JSON):
+    {
+      "name": "string (required)",
+      "phone": "string (required, 10 digits after cleaning)",
+      "email": "string (optional)",
+      "source": "website | walk-in | phone | whatsapp | email (required)",
+      "branch": 1
+    }
+  Do not send assigned_to to another user — 403 "Reassigning enquiries requires Branch Manager or Admin role."
+  Success 201: { "success": true, "data": { ...EnquirySerializer... } }
+
+----------------------------------------------------------------------------
+GET /api/v1/staff/enquiries/{id}/
+  Auth: Required (Admin JWT), role: staff
+  Description: Detail including nested enquiry_notes (only if assigned to caller).
+  Response 200: { "success": true, "data": { ... } }
+  Error 404: { "success": false, "error": { "code": 404, "message": "Enquiry not found or not assigned to you." } }
+
+----------------------------------------------------------------------------
+PATCH /api/v1/staff/enquiries/{id}/move/
+  Auth: Required (Admin JWT), role: staff
+  Description: Change pipeline status (choices: contacted, interested, converted, lost — not "new" via this endpoint).
+  Body: { "status": "interested" }
+  If request body includes assigned_to (reassign attempt): 403 "Reassigning enquiries requires Branch Manager or Admin role."
+  Response 200:
+    {
+      "success": true,
+      "message": "Enquiry moved from 'new' to 'interested'.",
+      "data": { "id": 1, "status": "interested" }
+    }
+  Error 404: enquiry not found or not assigned to caller (message as above).
+
+----------------------------------------------------------------------------
+POST /api/v1/staff/enquiries/{id}/notes/
+  Auth: Required (Admin JWT), role: staff
+  Body: { "text": "..." }
+  Description: Add timeline note to an enquiry assigned to the caller.
+  Response 201:
+    {
+      "success": true,
+      "message": "Note added successfully.",
+      "data": { "id": 10, "text": "...", "created_at": "..." }
+    }
+  Error 404: same as GET detail for out-of-scope id.
 
 ---
 
@@ -1565,12 +1844,14 @@ PATCH /api/v1/admin/plans/{id}/toggle-status/
 
 ---
 
-1f. ADMIN ALL SUBSCRIPTIONS LEDGER APIs (/api/v1/admin/subscriptions/, /api/v1/branch/subscriptions/, /api/v1/staff/subscriptions/)
+1f. ADMIN & BRANCH SUBSCRIPTIONS LEDGER APIs (/api/v1/admin/subscriptions/, /api/v1/branch/subscriptions/)
 ================================================================================
 Roles:
   - Admin: all branches
   - Branch Manager: own branch only
-  - Staff: assigned customers only
+Staff-facing subscription management (summary, record sale, renew, staff export) lives under
+  /api/v1/staff/subscriptions/ — see section **1f-staff** below (admin_panel.staff_subscriptions).
+
 Header: Authorization: Bearer <access_token>
 
 Ledger source:
@@ -1579,7 +1860,7 @@ Ledger source:
   - CustomerStaffAssignment for staff ownership
   - Performance: composite index on (transaction_type, created_at desc) speeds list ordering
 
-Filters:
+Filters (admin & branch list):
   - search: customer name or matri_id
   - status: active | expired | cancelled
   - payment_mode: cash | upi | card | netbanking
@@ -1591,7 +1872,7 @@ Validation / Business Rules
   - Invalid status -> 400 "Invalid status filter"
   - Invalid payment_mode -> 400 "Invalid payment mode"
   - Branch Manager: cannot query another branch_id -> 403 "Access denied"
-  - Export CSV: Admin and Branch Manager only; Staff -> 403 "Access denied"
+  - Export CSV (admin path only): Admin and Branch Manager only; staff use GET /api/v1/staff/subscriptions/export/
   - Website payment methods are included and normalized in response:
       - upi -> "UPI"
       - razorpay/stripe card flows -> "Card"
@@ -1671,13 +1952,109 @@ GET /api/v1/branch/subscriptions/
     - branch_id cannot reference other branches.
   Response 200: same structure as admin list.
 
+---
+
+1f-staff. STAFF SUBSCRIPTION MANAGEMENT (/api/v1/staff/subscriptions/)
+================================================================================
+UI: "Subscription Management — Subscriptions sold by you" (assigned customers via CustomerStaffAssignment).
+Implementation: admin_panel.staff_subscriptions (not the shared admin/branch ledger module).
+
+Auth: Admin JWT, **staff role only** — same access gate as /api/v1/staff/dashboard/
+  (resolve_staff_dashboard_request: active AdminUser, StaffProfile via admin_user, staff active).
+
+Scope:
+  - Ledger rows = Transaction where transaction_type=plan_purchase and user’s CustomerStaffAssignment.staff
+    equals the authenticated staff profile.
+  - Staff can list, view detail, KPI summary, record a new sale (POST), renew (POST), export CSV.
+  - Staff **cannot** delete subscriptions: DELETE /api/v1/staff/subscriptions/{id}/ -> 403
+    "Subscription deletion requires Admin role."
+
+GET /api/v1/staff/subscriptions/summary/
+  Description: KPI cards for the staff member’s ledger (successful plan purchases only).
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "total_sold": 1,
+        "active": 1,
+        "expired": 0,
+        "revenue": 9000
+      }
+    }
+  Notes:
+    - total_sold / revenue count only payment_status=success plan_purchase rows in scope.
+    - active / expired / cancelled labelling matches SubscriptionLedgerSerializer rules (UserPlan + payment_status).
+
 ----------------------------------------------------------------------------
 GET /api/v1/staff/subscriptions/
-  Auth: Required (Admin JWT; Staff scope)
-  Description: Staff-scoped subscriptions (assigned customers only).
-  Query params:
-    ?search=&status=&payment_mode=&page=&page_size=
-  Response 200: same structure as admin list.
+  Description: Paginated ledger for assigned customers only.
+  Query: ?search=&status=&page=&page_size=
+  - search — customer name or matri_id (icontains)
+  - status — active | expired | cancelled
+  - Invalid status -> 400 "Invalid status. Must be: active, expired, cancelled."
+  (No payment_mode filter on this endpoint.)
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "count": 10,
+        "next": null,
+        "previous": null,
+        "results": [ { ...same ledger fields as admin list (id, customer, matri_id, plan, amount, payment_mode, staff, branch, start_date, expiry_date, status)... } ]
+      }
+    }
+
+----------------------------------------------------------------------------
+GET /api/v1/staff/subscriptions/{id}/
+  Description: Single ledger row in staff scope.
+  Response 200: { "success": true, "data": { ... } }
+  Error 404: Subscription not found.
+
+----------------------------------------------------------------------------
+POST /api/v1/staff/subscriptions/
+  Description: Record a new plan sale (plan_only-style purchase: amount must equal plan.price; service charge tracked per gender like user-facing purchase).
+  Ensures CustomerStaffAssignment to this staff (403 if customer is assigned to another staff member).
+  Body (JSON):
+    {
+      "customer_matri_id": "AM100001",
+      "plan_id": 3,
+      "payment_mode": "upi",
+      "payment_reference": "TXN12345",
+      "amount": 9000
+    }
+    - customer_matri_id, plan_id, payment_mode, amount: required
+    - payment_reference: optional
+    - payment_mode: cash | upi | card | netbanking (stored on Transaction; CSV labels: Cash, UPI, Card, Netbanking)
+  Success 201:
+    { "success": true, "message": "Subscription recorded successfully.", "data": { ...ledger row... } }
+  Validation / errors (400 unless noted):
+    - customer_matri_id is required.
+    - plan_id is required.
+    - payment_mode is required.
+    - amount is required.
+    - Invalid payment mode. Must be: cash, upi, card, netbanking.
+    - Invalid or inactive plan. (plan missing or is_active=false)
+    - Amount must equal plan price (₹{plan.price}).
+    - Customer already has an active {plan.name} plan. Use renew instead.
+  Error 404: Customer not found. (unknown matri_id)
+  Error 403: This customer is assigned to another staff member.
+
+----------------------------------------------------------------------------
+POST /api/v1/staff/subscriptions/{id}/renew/
+  Description: Renew subscription linked to ledger transaction {id} (extends UserPlan.valid_until; creates new success Transaction).
+  Body (JSON): same payment fields as create (payment_mode, payment_reference optional, amount required; amount must equal plan.price).
+  Success 201:
+    { "success": true, "message": "Subscription renewed successfully.", "data": { ...new ledger row... } }
+  Error 400: validation messages as above; renew-specific e.g. "Renew is only available for the customer's current plan on file."
+  Error 404: Subscription not found (id out of scope).
+
+----------------------------------------------------------------------------
+ 
+----------------------------------------------------------------------------
+DELETE /api/v1/staff/subscriptions/{id}/
+  Description: Disallowed for staff.
+  Response 403:
+    { "success": false, "error": { "code": 403, "message": "Subscription deletion requires Admin role." } }
 
 ---
 
@@ -2025,7 +2402,8 @@ Roles:
   - Branch Manager: Commission Approval UI uses /api/v1/branch/commissions/ — KPI summary, list, detail, approve, cancel,
     bulk-approve, slip (own branch only); mark-paid is Admin-only (403 on branch mark-paid path)
   - Branch Manager: own branch read access on /api/v1/admin/commissions/ list/detail (POST manual create still allowed for own-branch staff)
-  - Staff: own commissions read-only on /api/v1/staff/commissions/
+  - Staff: My Commissions UI — dedicated read-only APIs under /api/v1/staff/commissions/ (admin_panel.staff_commissions):
+    summary/, list, detail, export (no approve/cancel/pay; mutations return 403).
 Header: Authorization: Bearer <access_token>
 
 Model: Commission
@@ -2176,12 +2554,109 @@ GET /api/v1/admin/commissions/{id}/slip/
     - Content-Disposition: attachment; filename="commission_<id>_slip.pdf"
 
 ----------------------------------------------------------------------------
+STAFF — My Commissions (/api/v1/staff/commissions/)  [admin_panel.staff_commissions]
+----------------------------------------------------------------------------
+Role: staff only (Admin JWT). All routes are GET-only for mutations semantics: POST / PATCH / PUT / DELETE on these
+  paths return 403:
+    { "success": false, "error": { "code": 403, "message": "Commission records are read-only." } }
+Staff profile resolution matches Staff Dashboard (admin_user → StaffProfile, then mobile fallback). Errors:
+  - 403 wrong role: "Access denied. Staff token required."
+  - 403 inactive: "Your account has been deactivated. Contact admin." (AdminUser inactive or StaffProfile.is_active false)
+  - 400 no profile: "Staff profile not configured. Contact admin."
+Data: only Commission rows for the logged-in staff (other staff never visible).
+
+GET /api/v1/staff/commissions/summary/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Query: none
+  Response 200 — KPI amounts (floats, rupees) across all own commissions:
+    {
+      "success": true,
+      "data": {
+        "pending": 0,
+        "approved": 0,
+        "paid": 900,
+        "total": 900
+      }
+    }
+  Notes: pending / approved / paid = sum of commission_amt for that status; total = sum of commission_amt (all statuses).
+
 GET /api/v1/staff/commissions/
-  Auth: Required (Admin JWT; Staff scope)
-  Description: Staff sees only own commissions.
+  Auth: Required (Admin JWT; role staff)
+  Body: none
   Query params:
-    ?status=&search=&page=&page_size=
-  Response 200: same structure as admin list (with summary + paginated results).
+    ?status=pending|approved|paid|cancelled   (optional; invalid -> 400 below)
+    &plan_id=<plans.Plan pk>                 (optional; matches Commission.plan_id OR subscription.plan_id)
+    &search=                                 (optional; customer name or matri_id, icontains)
+    &page= &page_size=                       (optional; page_size max 100)
+  Response 200 (paginated; no embedded summary — use summary/ for KPIs):
+    {
+      "success": true,
+      "data": {
+        "count": 12,
+        "next": "http://host/api/v1/staff/commissions/?page=2",
+        "previous": null,
+        "results": [
+          {
+            "id": 1,
+            "date": "2026-02-28",
+            "customer": "Priya Sharma",
+            "plan": "Gold",
+            "sale_amount": "9000.00",
+            "rate": 10.0,
+            "commission": "900.00",
+            "status": "paid"
+          }
+        ]
+      }
+    }
+  Field notes:
+    - date: ISO date from Commission.created_at (YYYY-MM-DD).
+    - rate: float (commission_rate %).
+    - sale_amount, commission: Decimal serialized as string in JSON (typical DRF).
+  Error 400 — invalid status:
+    { "success": false, "error": { "code": 400, "message": "Invalid status. Must be: pending, approved, paid, cancelled." } }
+  Error 400 — invalid plan_id (non-integer):
+    { "success": false, "error": { "code": 400, "message": "Invalid plan_id" } }
+
+GET /api/v1/staff/commissions/{id}/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Response 200 — same row shape as list plus matri_id:
+    {
+      "success": true,
+      "data": {
+        "id": 1,
+        "date": "2026-02-28",
+        "customer": "Priya Sharma",
+        "matri_id": "AM100001",
+        "plan": "Gold",
+        "sale_amount": "9000.00",
+        "rate": 10.0,
+        "commission": "900.00",
+        "status": "paid"
+      }
+    }
+  Error 404 — wrong id or another staff’s commission (auto-filtered as not found):
+    { "success": false, "error": { "code": 404, "message": "Commission record not found." } }
+
+GET /api/v1/staff/commissions/export/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Query: required format + same filters as list (status, plan_id, search):
+    ?format=pdf  OR  ?format=csv
+  Response 200 — CSV:
+    - Content-Type: text/csv; charset=utf-8
+    - Content-Disposition: attachment; filename="my_commissions.csv"
+    - Header row: Date, Customer, Matri ID, Plan, Sale Amount, Rate %, Commission, Status
+    - One row per matching commission (full export; not paginated).
+  Response 200 — PDF:
+    - Content-Type: application/pdf
+    - Content-Disposition: attachment; filename="my_commissions.pdf"
+    - Simple text PDF; first 80 data rows then a truncation line (use CSV for full export).
+  Error 400 — missing or invalid format:
+    { "success": false, "error": { "code": 400, "message": "Invalid format. Use ?format=pdf or ?format=csv." } }
+  Same 400 errors as list for status / plan_id filters.
 
 ----------------------------------------------------------------------------
 BRANCH MANAGER — Commission Approval (/api/v1/branch/commissions/)
@@ -2572,7 +3047,15 @@ POST /api/v1/branch/my-profiles/create/
       "phone_number": "9876543210",
       "gender": "F",
       "dob": "24-03-2000",
-      "email": "priya@example.com"
+      "email": "priya@example.com",
+
+      // Optional horoscope support (see "Horoscope fields" below)
+      "has_horoscope": true,
+      "birth_time": "10:30",
+      "birth_place": "Chennai",
+      "birth_latitude": 13.0827,
+      "birth_longitude": 80.2707,
+      "birth_timezone": 5.5
     }
   Response 201:
     {
@@ -2580,7 +3063,25 @@ POST /api/v1/branch/my-profiles/create/
       "message": "Profile created successfully. Matri ID: AM100123.",
       "data": { "matri_id": "AM100123", "name": "Priya Sharma", "phone": "9876543210" }
     }
-  Error 400: validation messages listed above.
+  Error 400: validation messages listed above (plus horoscope messages below).
+
+  Horoscope fields (optional; shared with POST /api/v1/staff/profiles/create/):
+    - has_horoscope (bool, default false): when true, the backend creates a
+      horoscope_profile (astrology bridge) record after the profile is created.
+    - birth_time (string, "HH:MM" or "HH:MM:SS")
+    - birth_place (string, max 255)
+    - birth_latitude (float, -90..90)
+    - birth_longitude (float, -180..180)
+    - birth_timezone (float, -12..14; defaults to 5.5 / IST when omitted)
+    When has_horoscope=true, date_of_birth (the dob field), birth_time and
+    birth_place are REQUIRED:
+      - "Date of birth is required when has_horoscope is true."
+      - "Birth time is required when has_horoscope is true."
+      - "Birth place is required when has_horoscope is true."
+    No horoscope is calculated at creation time. The bridge record is created
+    with is_calculated=false and calculated_at=null (pr_name, pr_dob, pr_tob,
+    pr_lat, pr_lon, pr_tz populated). Actual generation happens later via the
+    Horoscope Generator workflow.
 
 GET /api/v1/branch/my-profiles/{matri_id}/documents/
   Description: Return uploaded document URLs and missing slots.
@@ -2615,14 +3116,16 @@ POST /api/v1/branch/my-profiles/{matri_id}/send-email/
 
 ---
 
-1h. SALARY & PAYROLL APIs (/api/v1/admin/payroll/, /api/v1/branch/payroll/, /api/v1/staff/payroll/)
+1h. SALARY & PAYROLL APIs (/api/v1/admin/payroll/, /api/v1/branch/payroll/, /api/v1/staff/payroll/, /api/v1/staff/salary/)
 ================================================================================
 Roles:
   - Admin: generate monthly salary, list all, summary KPIs, approve, mark paid, download slip (/api/v1/admin/payroll/)
   - Branch Manager: Branch Salary Management UI uses /api/v1/branch/payroll/ — KPI summary, list, detail, approve drafts,
     download slip (own branch); month query uses MM-YYYY; generate and mark-paid return 403 with explicit messages
   - Branch Manager (legacy): may still use admin payroll GET list/detail/download/approve with own-branch scope (YYYY-MM month)
-  - Staff: GET own salary records only (staff role required on /api/v1/staff/payroll/)
+  - Staff: My Salary UI — use /api/v1/staff/salary/ (admin_panel.staff_salary): YTD summary, current month preview,
+    paginated history, PDF download (read-only). Legacy list: GET /api/v1/staff/payroll/ (also allows branch_manager;
+    month-scoped admin-style list).
 Header: Authorization: Bearer <access_token> (Admin JWT)
 
 Model: SalaryRecord
@@ -2783,9 +3286,271 @@ GET /api/v1/admin/payroll/{id}/download/
 
 ----------------------------------------------------------------------------
 GET /api/v1/staff/payroll/
-  Auth: Required (Admin JWT; role must be staff)
-  Query params: same as admin list (?month= & status= & branch_id= ignored for scope)
-  Description: Paginated list of the logged-in staff member’s salary rows only.
+  Auth: Required (Admin JWT; role staff or branch_manager)
+  Query params: same as admin list (?month=YYYY-MM & status= & branch_id=; staff sees own rows only)
+  Description: Legacy payroll list (month defaults to latest non-draft then latest month). Prefer /api/v1/staff/salary/
+    for the Staff Panel “My Salary” page (YTD KPIs, current month panel, year filter, slip rules).
+
+================================================================================
+1h-a. STAFF MY SALARY APIs (/api/v1/staff/salary/)  [admin_panel.staff_salary]
+================================================================================
+Role: staff only (Admin JWT). GET-only for business writes: POST / PATCH / PUT / DELETE return 403:
+  { "success": false, "error": { "code": 403, "message": "Salary records are read-only." } }
+Staff gate matches Staff Dashboard / My Commissions (wrong role, inactive, missing profile — same messages).
+
+----------------------------------------------------------------------------
+GET /api/v1/staff/salary/summary/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Query: none
+  Description: Calendar year-to-date (current year) totals for the logged-in staff’s SalaryRecord rows only.
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "ytd_gross_pay": 43600,
+        "ytd_commission": 3600,
+        "ytd_net_pay": 39400,
+        "records_count": 1
+      }
+    }
+  Notes: Integer rupees (truncating decimals). records_count = number of salary rows in that year for this staff.
+
+----------------------------------------------------------------------------
+GET /api/v1/staff/salary/current/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Query: none
+  Description: Current calendar month preview (SalaryRecord for month = first day of today’s month).
+  Response 200 — when a row exists:
+    {
+      "success": true,
+      "data": {
+        "month": "February 2026",
+        "basic": 35000,
+        "commission_approved": 900,
+        "allowances": 5000,
+        "deductions": 4200,
+        "gross": 43600,
+        "net_pay": 39400,
+        "status": "paid"
+      }
+    }
+  Response 200 — when no row for current month (zeros and null status):
+    {
+      "success": true,
+      "data": {
+        "month": "March 2026",
+        "basic": 0,
+        "commission_approved": 0,
+        "allowances": 0,
+        "deductions": 0,
+        "gross": 0,
+        "net_pay": 0,
+        "status": null
+      }
+    }
+  status: draft | approved | paid when present. UI may show deductions in red / negative; API returns deductions as a positive amount.
+
+----------------------------------------------------------------------------
+GET /api/v1/staff/salary/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Query params:
+    ?year=2026        (optional; 4-digit, 1900–2100; filters SalaryRecord.month by year)
+    &page= &page_size= (optional; page_size max 100)
+  Response 200 (paginated, newest payroll month first):
+    {
+      "success": true,
+      "data": {
+        "count": 1,
+        "next": null,
+        "previous": null,
+        "results": [
+          {
+            "id": 10,
+            "month": "February",
+            "year": 2026,
+            "basic": "35000.00",
+            "commission": "3600.00",
+            "allowances": "5000.00",
+            "deductions": "4200.00",
+            "gross": "43600.00",
+            "net": "39400.00",
+            "status": "paid",
+            "download_url": "https://host/api/v1/staff/salary/10/download/"
+          }
+        ]
+      }
+    }
+  Error 400 — invalid year (not 4 digits or out of range):
+    { "success": false, "error": { "code": 400, "message": "Invalid year. Use a 4-digit year e.g. 2026." } }
+  Note: Omitting year returns all years (paginated).
+
+----------------------------------------------------------------------------
+GET /api/v1/staff/salary/{id}/download/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Description: PDF salary slip for own record only; allowed only when status is approved or paid.
+  Response 200:
+    - Content-Type: application/pdf
+    - Content-Disposition: attachment; filename="salary_<id>_slip.pdf"
+  Error 404 — unknown id or not this staff’s row:
+    { "success": false, "error": { "code": 404, "message": "Salary record not found." } }
+  Error 400 — status is draft:
+    { "success": false, "error": { "code": 400, "message": "Salary slip available only for approved or paid records." } }
+
+----------------------------------------------------------------------------
+1h-a2. STAFF — Cash & Digital Payment Entry (/api/v1/staff/payments/)  [admin_panel.staff_payments]
+================================================================================
+UI title: "Cash & Digital Payment Entry — Record cash and GPay/UPI payments from customers."
+Role: staff only (Admin JWT). Same staff gate as Staff Dashboard (403 "Access denied. Staff token required." etc.).
+
+Scope: each staff user sees only PaymentEntry rows where staff = logged-in AdminUser.
+
+Receipt IDs: auto-generated RCP-{YYYY}-{NNN} (3-digit sequence per calendar year; sequence resets each Jan 1).
+Status flow: pending → verified (branch manager) → completed. New entries are created as pending.
+Important: Staff payment entry is a staging record only. The actual subscription purchase is recorded as a successful
+Transaction (plans_transaction) only when the Branch Manager verifies the entry; commission is created by the
+Transaction post_save signal at that time.
+
+GET /api/v1/staff/payments/summary/
+  Auth: Required (Admin JWT; role staff)
+  Query: none
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "title": "Cash & Digital Payment Entry",
+        "subtitle": "Record cash and GPay/UPI payments from customers.",
+        "today_cash": 9000.0,
+        "today_upi_gpay": 14500.0,
+        "total_today": 23500.0,
+        "pending_count": 1
+      }
+    }
+  Notes: KPIs use server local date for "today". today_cash / today_upi_gpay sum amounts for that day by mode.
+
+GET /api/v1/staff/payments/
+  Auth: Required (Admin JWT; role staff)
+  Query:
+    ?mode=cash|gpay_upi
+    &status=pending|verified|completed
+    &search=   (receipt_id, customer name, customer matri_id — icontains)
+    &date=YYYY-MM-DD  (filter created_at date)
+    &page=&page_size=  (page_size 1–100, default 20)
+  Error 400 — invalid status:
+    { "success": false, "error": { "code": 400, "message": "Invalid status filter. Must be: pending, verified, completed." } }
+  Error 400 — invalid mode:
+    { "success": false, "error": { "code": 400, "message": "Invalid mode filter. Must be: cash, gpay_upi." } }
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "count": 50,
+        "next": null,
+        "previous": null,
+        "results": [
+          {
+            "receipt_id": "RCP-2026-001",
+            "customer": { "matri_id": "AM100001", "name": "Priya Sharma" },
+            "plan": { "id": 3, "name": "Gold" },
+            "amount": "9000.00",
+            "mode": "cash",
+            "mode_label": "Cash",
+            "reference_no": "",
+            "status": "pending",
+            "notes": "",
+            "created_at": "2026-03-04T10:30:00+05:30",
+            "verified_at": null,
+            "detail_url": "https://host/api/v1/staff/payments/RCP-2026-001/",
+            "receipt_pdf_url": "https://host/api/v1/staff/payments/RCP-2026-001/receipt/"
+          }
+        ]
+      }
+    }
+
+POST /api/v1/staff/payments/
+  Auth: Required (Admin JWT; role staff)
+  Content-Type: application/json
+  Body (JSON):
+    {
+      "mode": "cash",
+      "customer_matri_id": "AM100001",
+      "plan_id": 3,
+      "amount": 9000,
+      "reference_no": "TXN123",
+      "notes": "Collected at office"
+    }
+  Rules:
+    - mode: required — cash | gpay_upi
+    - customer_matri_id: required; user must exist with role=user and be assigned to this staff (CustomerStaffAssignment);
+      else 404 "Customer not found."
+    - plan_id: required; Plan must exist and is_active=true; else 400 "Invalid or inactive plan."
+    - amount: required, must be > 0 and exactly equal to plan.price; else
+      "Amount must equal plan price (₹{plan.price})." (rupee symbol as returned)
+    - reference_no: optional for cash; required for gpay_upi — else
+      "reference_no is required for GPay/UPI payments."
+    - branch on row = staff’s StaffProfile.branch
+  Validation messages (exact):
+    - "mode is required."
+    - "Invalid payment mode. Must be: cash or gpay_upi."
+    - "customer_matri_id is required."
+    - "Customer not found." → 404
+    - "plan_id is required."
+    - "Invalid or inactive plan."
+    - "amount is required."
+    - "Amount must be greater than zero."
+  Response 201:
+    {
+      "success": true,
+      "message": "Payment entry recorded. Receipt: RCP-2026-001.",
+      "data": { ...same fields as list row plus branch, verified_by ... }
+    }
+  Note: This endpoint does NOT create a subscription Transaction. Verification is done by Branch Manager via
+    PATCH /api/v1/branch/payments/{receipt_id}/verify/
+
+GET /api/v1/staff/payments/{receipt_id}/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Response 200: { "success": true, "data": { ...detail... } }
+  Error 404:
+    { "success": false, "error": { "code": 404, "message": "Payment record not found." } }
+
+GET /api/v1/staff/payments/{receipt_id}/receipt/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Response 200: application/pdf; Content-Disposition: attachment; filename="RCP-2026-001.pdf"
+  Error 404: "Payment record not found."
+
+----------------------------------------------------------------------------
+BRANCH — Payment Verification (/api/v1/branch/payments/)  [admin_panel.staff_payments]
+----------------------------------------------------------------------------
+Role: Branch Manager only (Admin JWT). Scope: only PaymentEntry rows within the branch manager’s branch.
+
+PATCH /api/v1/branch/payments/{receipt_id}/verify/
+  Auth: Required (Admin JWT; role branch_manager)
+  Body: none
+  Description: Verify a pending staff payment entry. On success:
+    - Creates the successful plan purchase Transaction + UserPlan updates (same as staff subscription sale flow)
+    - Links PaymentEntry.transaction to the created Transaction
+    - Sets PaymentEntry.status=verified, verified_by, verified_at
+    - Commission is created automatically by the Transaction post_save signal
+  Response 200:
+    { "success": true, "message": "Payment verified successfully.", "data": { ...detail... } }
+  Error 400 — non-pending:
+    { "success": false, "error": { "code": 400, "message": "Only pending payments can be verified." } }
+  Error 404:
+    { "success": false, "error": { "code": 404, "message": "Payment record not found." } }
+
+PATCH /api/v1/branch/payments/{receipt_id}/complete/
+  Auth: Required (Admin JWT; role branch_manager)
+  Body: none
+  Description: Mark a verified payment entry as completed (no additional ledger writes).
+  Response 200:
+    { "success": true, "message": "Payment marked as completed.", "data": { ...detail... } }
+  Error 400 — not verified:
+    { "success": false, "error": { "code": 400, "message": "Only verified payments can be completed." } }
 
 ---
 
@@ -3020,7 +3785,13 @@ GET /api/v1/admin/district-analysis/geojson/
 ================================================================================
 Roles:
   - Admin: full list, detail, PATCH, verify, assign staff, block, delete, merge
-  - Branch Manager & Staff: list + detail + PATCH + verify + assign + block for users they may access (own branch / assigned profiles); cannot DELETE or merge
+  - Branch Manager: list + detail + PATCH + verify + assign + block for users in branch scope; cannot DELETE or merge
+  - Staff: use GET /api/v1/staff/profiles/… for “My Profiles” (summary, table, create, detail, refresh, wishlist, email,
+    documents) — assigned profiles only. Staff may still use GET /api/v1/admin/profiles/ (assigned-only list) and
+    GET/PATCH /api/v1/admin/profiles/{matri_id}/ for edits, but must NOT verify or delete:
+    - PATCH with `admin_verified` -> 403 "Profile verification requires Branch Manager or Admin role."
+    - PATCH /api/v1/admin/profiles/{matri_id}/verify/ -> 403 (same message)
+    - DELETE /api/v1/admin/profiles/{matri_id}/ -> 403 "Profile deletion requires Admin role."
 Header: Authorization: Bearer <access_token> (Admin JWT)
 
 User model additions:
@@ -3059,9 +3830,279 @@ GET /api/v1/admin/profiles/
     - Listing does not create or mutate UserProfile rows; it only reads existing data.
 
 ----------------------------------------------------------------------------
+STAFF — My Profiles (/api/v1/staff/profiles/)  [admin_panel.staff_profiles]
+----------------------------------------------------------------------------
+Role: staff only (Admin JWT). Staff gate: active staff + StaffProfile (admin_user link or mobile fallback) — same as
+  Staff Dashboard / My Commissions / My Salary. Wrong role -> 403 "Access denied. Staff token required."; missing
+  profile -> 400 "Staff profile not configured. Contact admin."; inactive -> 403 deactivate message.
+
+Scope: only users with CustomerStaffAssignment to the logged-in staff. Inaccessible matri_id -> 404
+  "Profile not found or not assigned to you."
+
+Completeness (summary, list, refresh): 6 steps — location, religion, personal, education, about_me, profile_photo
+  (same as Branch Manager My Profiles list KPIs).
+
+Staff cannot set admin_verified via PATCH here or on admin profile routes (see section header).
+
+  Member-style registration (create + PATCH): Staff can send the same nested section payloads as
+  PATCH /api/v1/admin/profiles/{matri_id}/ (basic_details, location_details, religion_details,
+  personal_details, family_details, education_details, about_me) plus optional image uploads.
+  No OTP: new users are created with mobile_verified=true. Commission is not created at signup;
+  when the customer completes a successful plan purchase while assigned to this staff
+  (CustomerStaffAssignment), commission is recorded per backend transaction signals.
+
+GET /api/v1/staff/profiles/summary/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Query: none
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "total_profiles": 6,
+        "verified": 3,
+        "unverified": 3,
+        "subscribed": 5,
+        "incomplete_count": 2,
+        "incomplete_message": "2 profile(s) with incomplete data need attention"
+      }
+    }
+  Notes: incomplete_message is null when incomplete_count is 0. subscribed = active UserPlan (valid).
+
 GET /api/v1/staff/profiles/
-  Auth: Required (Admin JWT; role must be staff)
-  Description: Same filters as admin list, scoped to assigned profiles only.
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Query params:
+    ?filter=all|incomplete|complete|subscribed|unsubscribed|verified|unverified   (default: all)
+    &search=   (name or matri_id)
+    &page=&page_size=   (page_size 1–100, default 20)
+  Error 400 — invalid filter:
+    { "success": false, "error": { "code": 400, "message": "Invalid filter. Must be: all, incomplete, complete, subscribed, unsubscribed, verified, unverified." } }
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "count": 6,
+        "page": 1,
+        "page_size": 20,
+        "next": null,
+        "previous": null,
+        "results": [
+          {
+            "matri_id": "AM100001",
+            "name": "Priya Sharma",
+            "gender": "Female",
+            "age": 28,
+            "religion": "Hindu",
+            "caste": "Brahmin",
+            "subscription_plan": "Gold",
+            "is_verified": true,
+            "completeness": 95,
+            "profile_status": "incomplete",
+            "is_wishlisted": false,
+            "profile_photo": "https://host/media/...",
+            "quick_actions": {
+              "edit": "https://host/api/v1/staff/profiles/AM100001/",
+              "view": "https://host/api/v1/staff/profiles/AM100001/",
+              "refresh": "https://host/api/v1/staff/profiles/AM100001/refresh/",
+              "wishlist": "https://host/api/v1/staff/profiles/AM100001/wishlist/",
+              "send_email": "https://host/api/v1/staff/profiles/AM100001/send-email/",
+              "documents": "https://host/api/v1/staff/profiles/AM100001/documents/"
+            }
+          }
+        ]
+      }
+    }
+  Note: No verify URL in quick_actions (staff cannot verify).
+
+GET /api/v1/staff/profiles/{matri_id}/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Response 200: Same shape as GET /api/v1/admin/profiles/{matri_id}/ (full profile + admin block).
+    profile_completion_percentage uses the 6-step My Profiles formula for this module.
+  Error 404: "Profile not found or not assigned to you."
+
+PATCH /api/v1/staff/profiles/{matri_id}/
+  Auth: Required (Admin JWT; role staff)
+  Content-Type: application/json  OR  multipart/form-data
+  Description: Partial update — same optional keys as PATCH /api/v1/admin/profiles/{matri_id}/ (see that block for
+    field names: basic_details, location_details, religion_details, personal_details, family_details,
+    education_details, about_me, has_horoscope). Do not send `admin_verified` — 403
+    "Profile verification requires Branch Manager or Admin role."
+  JSON body: identical optional structure to admin PATCH (about_me: string or { "about_me": "..." }; max 500 chars).
+  Multipart: put the same JSON object in form field `registration`, `data`, `payload`, or `profile` (one of these);
+    other form keys merge into the payload; file fields are listed under POST …/create/ (full_photo, passport_photo,
+    profile_photo, selfie / selfie_photo, family_photo, aadhaar_front, aadhaar_back).
+  Response 200:
+    { "success": true, "message": "Profile updated successfully.", "data": { "...": "refreshed profile + admin" } }
+  Error 400: "Cannot edit a blocked profile. Contact admin." | about_me too long:
+    "About me must be 500 characters or fewer."
+  Error 403: admin_verified in body — verify message above.
+  Error 404: "Profile not found or not assigned to you."
+
+DELETE /api/v1/staff/profiles/{matri_id}/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Response 403:
+    { "success": false, "error": { "code": 403, "message": "Profile deletion requires Admin role." } }
+
+PATCH /api/v1/staff/profiles/{matri_id}/refresh/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "matri_id": "AM100001",
+        "completeness": 83,
+        "profile_status": "incomplete",
+        "steps_remaining": ["photos"]
+      }
+    }
+  Error 404: "Profile not found or not assigned to you."
+
+POST /api/v1/staff/profiles/{matri_id}/wishlist/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Response 200 (toggled on): { "success": true, "data": { "is_wishlisted": true }, "message": "Added to wishlist." }
+  Response 200 (toggled off): { "success": true, "data": { "is_wishlisted": false }, "message": "Removed from wishlist." }
+  Error 400: "No linked user account found to manage wishlist."
+  Error 404: "Profile not found or not assigned to you."
+
+POST /api/v1/staff/profiles/create/
+  Auth: Required (Admin JWT; role staff)
+  Description: Creates User + UserProfile in the staff’s branch (master.Branch from StaffProfile.branch.code),
+    applies optional registration sections (same shapes as member / admin profile PATCH), optional photo uploads,
+    sets CustomerStaffAssignment to the logged-in staff, and sets mobile_verified=true (no OTP).
+  Content-Type: application/json  OR  multipart/form-data
+
+  Required core fields (JSON root or merged from multipart):
+    - name (string)
+    - phone_number — also accepted: phone, mobile (10-digit Indian mobile after normalize)
+    - gender: M | F | O
+    - dob: DD-MM-YYYY
+    - terms_accepted: true (or "true" / "1" / "yes" as string) — mirrors user registration consent
+  Optional core:
+    - email
+    - profile_for: myself | son | daughter | brother | sister | friend | relative
+      (may also appear inside basic_details.profile_for; root value is applied if basic_details omits it)
+  Optional section objects (same field names as PATCH /api/v1/admin/profiles/{matri_id}/):
+    basic_details, location_details, religion_details, personal_details, family_details, education_details, about_me
+    (string or { "about_me": "..." }, max 500 characters).
+  Optional horoscope fields (root level):
+    - has_horoscope (bool, default false): when true, a horoscope_profile (astrology bridge) record
+      is created after the profile (no calculation; is_calculated=false, calculated_at=null).
+    - birth_time ("HH:MM" or "HH:MM:SS"), birth_place (string, max 255),
+      birth_latitude (-90..90), birth_longitude (-180..180), birth_timezone (-12..14, default 5.5 / IST).
+    When has_horoscope=true, dob, birth_time and birth_place are required:
+      "Date of birth is required when has_horoscope is true." /
+      "Birth time is required when has_horoscope is true." /
+      "Birth place is required when has_horoscope is true."
+    The bridge record stores pr_name, pr_dob, pr_tob, pr_lat, pr_lon, pr_tz; actual horoscope
+    generation happens later via the Horoscope Generator workflow.
+  Multipart: send one JSON object in form field `registration`, `data`, `payload`, or `profile`; other non-file
+    form fields are merged into the same dict. File parts use these names:
+    - full_photo, passport_photo, profile_photo, selfie or selfie_photo, family_photo, aadhaar_front, aadhaar_back
+    (backend maps passport_photo → UserPhotos.profile_photo; full_photo → UserPhotos.full_photo).
+    Multipart keys are normalized (spaces/slashes → underscores), so e.g. "selfie / selfie_photo" is accepted
+    as selfie_photo. Files are read from both request.FILES and file parts exposed on request.data.
+
+  Example — full JSON (minimal + sections):
+    {
+      "name": "Priya Sharma",
+      "phone_number": "9876543210",
+      "gender": "F",
+      "dob": "24-03-2000",
+      "email": "priya@example.com",
+      "terms_accepted": true,
+      "profile_for": "daughter",
+      "location_details": {
+        "country_id": 1,
+        "state_id": 2,
+        "district_id": 3,
+        "city_id": 4,
+        "address": "Street, area"
+      },
+      "personal_details": {
+        "marital_status": "Never Married",
+        "height_cm": 165,
+        "weight_kg": "55.00",
+        "complexion": "Wheatish"
+      },
+      "education_details": {
+        "highest_education_id": 1,
+        "education_subject_id": 1,
+        "employment_status": "Government Employee",
+        "occupation_id": 1,
+        "annual_income_id": 1
+      },
+      "about_me": "Short bio text.",
+      "has_horoscope": true,
+      "birth_time": "10:30",
+      "birth_place": "Chennai",
+      "birth_latitude": 13.0827,
+      "birth_longitude": 80.2707,
+      "birth_timezone": 5.5
+    }
+
+  Field / validation messages (first error in error.message; create may include error.details map):
+    - name required -> "Name is required."
+    - phone required -> "Phone number is required."
+    - phone invalid -> "Enter a valid 10-digit phone number."
+    - duplicate phone -> "Phone number already registered."
+    - gender required / invalid -> "Gender is required." / "Gender must be M, F, or O."
+    - dob required / format -> "Date of birth is required." / "Invalid date format. Use DD-MM-YYYY."
+    - optional email invalid -> "Invalid email address."
+    - terms not accepted -> "You must accept the Terms & Conditions and Privacy Policy."
+    - invalid profile_for -> "Invalid profile_for. Use: myself, son, daughter, brother, sister, friend, relative."
+    - section validation -> message from failing section (key may appear in details).
+
+  Response 201:
+    {
+      "success": true,
+      "message": "Profile created successfully. Matri ID: AM100123.",
+      "data": {
+        "matri_id": "AM100123",
+        "name": "Priya Sharma",
+        "phone": "9876543210",
+        "profile_completion_percentage": 71
+      }
+    }
+  Error 400: branch cannot be resolved -> "Staff branch could not be resolved. Contact admin."
+  Error 400: invalid JSON in multipart blob -> message starts with "Invalid JSON in …"
+
+POST /api/v1/staff/profiles/{matri_id}/send-email/
+  Auth: Required (Admin JWT; role staff)
+  Content-Type: application/json
+  Body (JSON): { "template_id": 1 }
+  Uses EmailTemplate (same as branch My Profiles).
+  Response 200: { "success": true, "message": "Email sent successfully to user@example.com." }
+  Error 400: "This profile has no registered email address." | "template_id is required." |
+             "Email template is inactive. Activate it first."
+  Error 404: "Email template not found."
+  Error 404 (profile): "Profile not found or not assigned to you."
+
+GET /api/v1/staff/profiles/{matri_id}/documents/
+  Auth: Required (Admin JWT; role staff)
+  Body: none
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "matri_id": "AM100001",
+        "documents": {
+          "profile_photo": "https://...",
+          "full_photo": null,
+          "selfie_photo": null,
+          "family_photo": null,
+          "aadhaar_front": null,
+          "aadhaar_back": null
+        },
+        "uploaded_count": 1,
+        "missing": ["full_photo", "selfie_photo", "family_photo", "aadhaar_front", "aadhaar_back"]
+      }
+    }
+  Error 404: "Profile not found or not assigned to you."
 
 ----------------------------------------------------------------------------
 GET /api/v1/admin/profiles/{matri_id}/
@@ -3072,16 +4113,21 @@ GET /api/v1/admin/profiles/{matri_id}/
 ----------------------------------------------------------------------------
 PATCH /api/v1/admin/profiles/{matri_id}/
   Auth: Required (Admin JWT; BM/Staff scoped)
-  Content-Type: application/json
-  Description: Partial update — send only keys you want to change. Nested objects use the same field names as
-    PATCH /api/v1/profile/basic/, /profile/location/, /profile/religion/, etc.
-  Body (JSON) — all keys optional; combine any subset in one request:
+  Content-Type: application/json  OR  multipart/form-data
+  Description: Partial update — send only keys you want to change. All section keys use the same nested shape as
+    staff/branch profile PATCH. Master FKs must be active IDs from /api/v1/master/… (country_id, state_id, district_id,
+    city_id, religion_id, caste_id, mother_tongue_id, marital_status_id, highest_education_id, education_subject_id,
+    occupation_id, annual_income_id). When multiple location or religion+caste IDs are sent together, hierarchy is validated
+    (e.g. state belongs to country). Response 200 always returns the full profile object (all sections + photos + about_me);
+    missing values appear as null or empty strings/arrays — same shape as GET.
+
+  A) application/json — optional keys; combine any subset in one request:
     {
       "admin_verified": true,
       "has_horoscope": true,
       "basic_details": {
         "name": "Priya Sharma",
-        "gender": "male | female | other",
+        "gender": "M | F | O  (or Male/Female/Other)",
         "dob": "15-05-1998",
         "email": "user@example.com",
         "profile_for": "myself | son | daughter | brother | sister | friend | relative"
@@ -3095,20 +4141,28 @@ PATCH /api/v1/admin/profiles/{matri_id}/
       },
       "religion_details": {
         "religion_id": 1,
+        "religion": "Hindu",
         "caste_id": 2,
+        "caste": "Nair",
         "mother_tongue_id": 1,
+        "mother_tongue": "Malayalam",
         "partner_religion_preference": "",
         "partner_preference_type": "own_religion_only | open_to_all | specific_religions",
+        "partner_preference_type_label": "Specific religions",
         "partner_religion_ids": [1, 2],
-        "partner_caste_preference": "any | own_caste_only"
+        "partner_religion_names": ["Hindu", "Christian"],
+        "partner_caste_preferences": { "<religion_id string>": [<caste_id>, ...] },
+        "partner_age_from": 24,
+        "partner_age_to": 30
       },
       "personal_details": {
         "marital_status": "Never Married",
+        "marital_status_id": 1,
         "has_children": false,
         "number_of_children": 0,
         "height_cm": 165,
         "weight_kg": "55.00",
-        "complexion": "Fair | Wheatish | Dark | Very Fair",
+        "complexion": "Fair | Wheatish | Dark | Very Fair | Wheatish Brown | Other",
         "colour": "",
         "blood_group": "O+"
       },
@@ -3121,7 +4175,9 @@ PATCH /api/v1/admin/profiles/{matri_id}/
         "married_brothers": 0,
         "sisters": 0,
         "married_sisters": 0,
-        "about_family": ""
+        "about_family": "",
+        "family_type": "",
+        "family_status": ""
       },
       "education_details": {
         "highest_education_id": 1,
@@ -3132,8 +4188,39 @@ PATCH /api/v1/admin/profiles/{matri_id}/
       },
       "about_me": "Short paragraph text"
     }
-  Note: For about_me you may send a string (as above) or { "about_me": "..." } — both are accepted.
-  Response 200: { "success": true, "data": { ...same shape as GET /api/v1/admin/profiles/{matri_id}/... } }
+    Note: religion_details above matches GET /api/v1/profile/religion/ (includes partner_age_from/partner_age_to alongside partner prefs).
+    Note: Send either marital_status (master name) or marital_status_id, not both.
+
+  B) multipart/form-data — same nested JSON in one form field named profile (or data, payload, registration), plus file
+    fields at the top level (same as staff create/PATCH):
+      profile_photo, passport_photo (stored as profile_photo), full_photo, selfie_photo, family_photo,
+      aadhaar_front, aadhaar_back
+    Example fields: profile = {"basic_details":{...},"location_details":{...}, ...} ; profile_photo = <file>
+
+  Note: For about_me you may send a string or { "about_me": "..." } — both are accepted.
+  Response 200: { "success": true, "data": { ...full GET shape including photos and all sections... } }
+  Staff role: if merged body includes `admin_verified` -> 403
+    "Profile verification requires Branch Manager or Admin role." (use Branch Manager or Admin to verify.)
+
+----------------------------------------------------------------------------
+Platform admin — per-section PATCH (role `admin` only; IsAdminUser)
+----------------------------------------------------------------------------
+  Same base path prefix `/api/v1/admin/profiles/{matri_id}/…`. The member is always loaded by `matri_id` (role=user);
+  these routes do not use `request.user` as the profile being edited. Reuses the same serializers/validation as
+  `/api/v1/profile/…` member endpoints. Returns only the updated section in `data`.
+
+  PATCH /api/v1/admin/profiles/{matri_id}/basic/       Content-Type: application/json — body: BasicDetailsUpdate fields.
+  PATCH /api/v1/admin/profiles/{matri_id}/location/    JSON — LocationDetailsUpdate fields (master IDs validated).
+  PATCH /api/v1/admin/profiles/{matri_id}/religion/    JSON — ReligionDetailsUpdate fields.
+  PATCH /api/v1/admin/profiles/{matri_id}/personal/   JSON — PersonalDetailsUpdate fields.
+  PATCH /api/v1/admin/profiles/{matri_id}/education/   JSON — EducationDetailsUpdate fields (context user = target).
+  PATCH /api/v1/admin/profiles/{matri_id}/about/       JSON — AboutDetailsUpdate (`about_me`).
+  PATCH /api/v1/admin/profiles/{matri_id}/photos/      multipart/form-data and/or JSON — UserPhotos fields plus optional
+    file keys: profile_photo, passport_photo (→ profile_photo), full_photo, selfie_photo, family_photo, aadhaar_front,
+    aadhaar_back (same as staff multipart); may embed JSON in form field `profile`/`data`/`payload`/`registration`.
+
+  Response 200 each: `{ "success": true, "data": { …section read serializer… } }` (photos: image URLs; about: `{ "about_me": "…" }`).
+  403 if JWT user is not platform admin. 404 if matri_id not found.
 
 ----------------------------------------------------------------------------
 PATCH /api/v1/admin/profiles/{matri_id}/verify/
@@ -3147,6 +4234,7 @@ PATCH /api/v1/admin/profiles/{matri_id}/verify/
   Setting verified to true requires profile_status=completed (all 7 steps) — else 400 "Cannot verify an incomplete profile".
   Response 200:
     { "success": true, "data": { "matri_id": "AM100001", "verified": true } }
+  Staff role: 403 "Profile verification requires Branch Manager or Admin role." (staff must not call this endpoint.)
 
 ----------------------------------------------------------------------------
 PATCH /api/v1/admin/profiles/{matri_id}/assign-staff/
@@ -3172,6 +4260,7 @@ DELETE /api/v1/admin/profiles/{matri_id}/
   Auth: Required (Admin JWT; Admin role only)
   Description: Soft delete — sets is_active=false and replaces mobile with a short unique anonymized value (preserves unique constraint).
   Response 200: { "success": true, "data": { "matri_id": "AM100001", "soft_deleted": true } }
+  Staff role: 403 "Profile deletion requires Admin role."
 
 ----------------------------------------------------------------------------
 POST /api/v1/admin/profiles/merge/
@@ -3195,7 +4284,9 @@ POST /api/v1/admin/profiles/merge/
 GET /api/v1/admin/dashboard/recent-activity/
   Auth: Required (Admin JWT)
   Description:
-    - Staff role: returns last 10 notification logs for users assigned to logged-in staff.
+    - Staff role: returns last 10 real activity events for logged-in staff.
+      Sources include assigned profiles, subscription sales, enquiries, follow-up notes,
+      and commission updates.
     - Admin/Branch Manager: returns existing global recent notification logs.
 
   Staff Response 200:
@@ -3204,12 +4295,11 @@ GET /api/v1/admin/dashboard/recent-activity/
       "data": {
         "logs": [
           {
-            "id": 101,
-            "type": "notification",
-            "channel": "sms",
-            "recipient": "+919999999999",
-            "success": true,
-            "created_at": "19-03-2026"
+            "id": "sale-210",
+            "type": "subscription_sale",
+            "message": "Sold Gold subscription to Priya Sharma",
+            "created_at": "2026-03-24T09:54:59.809986+00:00",
+            "relative_time": "3 hr ago"
           }
         ]
       }
@@ -3263,27 +4353,36 @@ GET /api/v1/dashboard/new-matches/
 --- Suggested Profiles ---
 GET /api/v1/dashboard/suggestions/
   Suggest profiles based on partner preference, location, age range, education.
-  Query params: limit (default 8, max 50)
+  Query params:
+    page      (default 1)
+    page_size (default 8, max 50)
+    limit     (deprecated alias for page_size; used when page_size is not sent)
   Response 200:
     {
       "success": true,
-      "data": [
-        {
-          "matri_id": "AM100021",
-          "name": "Sneha Patel",
-          "age": 27,
-          "location": "Ahmedabad",
-          "education": "B.Com",
-          "occupation": "CA",
-          "height": "5'6\"",
-          "religion": "Hindu",
-          "profile_photo": "https://cdn.site/p2.jpg",
-          "match_percentage": 92,
-          "is_online": true,
-          "is_verified": true,
-          "is_premium": true
-        }
-      ]
+      "data": {
+        "total": 24,
+        "page": 1,
+        "page_size": 8,
+        "limit": 8,
+        "results": [
+          {
+            "matri_id": "AM100021",
+            "name": "Sneha Patel",
+            "age": 27,
+            "location": "Ahmedabad",
+            "education": "B.Com",
+            "occupation": "CA",
+            "height": "5'6\"",
+            "religion": "Hindu",
+            "profile_photo": "https://cdn.site/p2.jpg",
+            "match_percentage": 92,
+            "is_online": true,
+            "is_verified": true,
+            "is_premium": true
+          }
+        ]
+      }
     }
 
 --- Today's Picks ---
@@ -3372,7 +4471,8 @@ Upload Photos: POST /api/v1/profile/photos/
   Body (form): profile_photo, full_photo, selfie_photo, family_photo (each optional file)
 
 Set Partner Preferences: POST /api/v1/profile/partner-preference/ or PATCH /api/v1/profile/partner-preferences/
-  Body (JSON): { "partner_preference_type": "own_religion_only"|"open_to_all"|"specific_religions", "partner_religion_ids": [int, ...], "partner_caste_preference": "any"|"own_caste_only" }
+  Request body (JSON): uses master ids — partner_religion_ids, partner_caste_preferences { "<religion_id>": [<caste_id>, ...] }, partner_age_from, partner_age_to (see section 3a).
+  GET same path: response uses display names (partner_religion_names; partner_caste_preferences keyed by religion name → caste name lists), not ids.
 
 --- Plan Upgrade ---
 GET /api/v1/plans/
@@ -3394,7 +4494,7 @@ Quick reference:
   DELETE /profile/photos/{photo_id}/  Delete one specific photo by id
   GET    /profile/religion/     Religion section
   PATCH  /profile/religion/     Update religion
-  GET    /profile/partner-preferences/   Partner religion/caste preference
+  GET    /profile/partner-preferences/   Partner pref. (read: religion & caste names; write: ids in PATCH)
   PATCH  /profile/partner-preferences/  Update partner preference
   GET    /profile/personal/     Personal section
   PATCH  /profile/personal/     Update personal
@@ -3421,14 +4521,17 @@ all fields in the body are optional (partial update). Auth: JWT required for all
   2. Location
      PATCH /api/v1/profile/location/
      Body (JSON): { "country_id": int, "state_id": int, "district_id": int, "city_id": int, "address": string }
-     IDs must exist in master. Response 200: { "success": true, "data": { ... } }
-     Error 400: Invalid country_id, state_id, district_id, or city_id.
+     Also accepts optional horoscope fields (has_horoscope, birth_time, birth_place, birth_latitude,
+     birth_longitude, birth_timezone) -> persisted to UserProfile + horoscope_profile EXE bridge.
+     See "POST /api/v1/profile/location/" for full horoscope field rules.
+     IDs must exist in master. Response 200: { "success": true, "data": { ...location..., "horoscope": {...} } }
+     Error 400: Invalid country_id, state_id, district_id, or city_id; or horoscope validation.
 
   3. Religion
      PATCH /api/v1/profile/religion/
-     Body (JSON): { "religion_id": int, "caste_id": int, "mother_tongue_id": int, "partner_religion_preference": string, "partner_preference_type", "partner_religion_ids", "partner_caste_preference" }
-     Response 200: { "success": true, "data": { ... } }
-     Partner preference also has dedicated GET/PATCH at /api/v1/profile/partner-preferences/
+     Body (JSON): Same partner fields as 3a (ids): partner_preference_type, partner_religion_ids, partner_caste_preferences, partner_age_from, partner_age_to, plus religion_id, caste_id, mother_tongue_id, legacy partner_religion_preference.
+     Response 200: { "success": true, "data": { ... } } including partner_age_* on GET.
+     Dedicated partner prefs: PATCH|POST /api/v1/profile/partner-preferences/ (alias partner-preference/) remains available for editing only partner prefs; GET returns display names there (section 3a).
 
   4. Personal
      PATCH /api/v1/profile/personal/
@@ -3465,7 +4568,7 @@ all fields in the body are optional (partial update). Auth: JWT required for all
      Error 400: Invalid photo_id.
      Error 404: No photos found for user OR image for that photo_id is already empty.
 
-(An additional section, Family, has PATCH /api/v1/profile/family/ with body: father_name, father_occupation, mother_name, mother_occupation, brothers, married_brothers, sisters, married_sisters, about_family — not part of the 7-step completion.)
+(An additional section, Family, has PATCH /api/v1/profile/family/ with JSON body including: father_name, father_status, father_occupation, mother_name, mother_status, mother_occupation, brothers, married_brothers, sisters, married_sisters, about_family, family_type, family_status — father_status and mother_status are Alive or Late; not part of the 7-step completion.)
 
 --- Base profile (full) ---
 GET /api/v1/profile/
@@ -3482,7 +4585,7 @@ GET /api/v1/profile/
         "religion_details": { "religion_id", "religion", "caste_id", "caste", "mother_tongue_id", "mother_tongue", "partner_religion_preference" },
         "personal_details": { "marital_status_id", "marital_status", "children_count", "height_cm", "weight_kg", "colour", "blood_group" },
         "location_details": { "country_id", "country", "state_id", "state", "district_id", "district", "city_id", "city", "address" },
-        "family_details": { "father_name", "father_occupation", "mother_name", "mother_occupation", "brothers", "married_brothers", "sisters", "married_sisters", "about_family" },
+        "family_details": { "father_name", "father_status", "father_occupation", "mother_name", "mother_status", "mother_occupation", "brothers", "married_brothers", "sisters", "married_sisters", "about_family", "family_type", "family_status" },
         "education_details": { "highest_education_id", "highest_education", "education_subject_id", "education_subject", "employment_status", "occupation_id", "occupation", "annual_income_id", "annual_income" },
         "about_me": "string"
       }
@@ -3528,28 +4631,218 @@ DELETE /api/v1/profile/photos/{photo_id}/
 --- 3. Religion Details ---
 GET /api/v1/profile/religion/
   Auth: Required (JWT)
-  Response 200: { "success": true, "data": { "religion_id", "religion", "caste_id", "caste", "mother_tongue_id", "mother_tongue", "partner_religion_preference", "partner_preference_type", "partner_religion_ids", "partner_caste_preference" } }
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "religion_id": 1,
+        "religion": "Hindu",
+        "caste_id": 10,
+        "caste": "Nair",
+        "mother_tongue_id": 3,
+        "mother_tongue": "Malayalam",
+        "partner_religion_preference": "same_religion_only",
+        "partner_preference_type": "specific_religions",
+        "partner_preference_type_label": "Specific religions",
+        "partner_religion_ids": [1, 2],
+        "partner_religion_names": ["Hindu", "Christian"],
+        "partner_caste_preferences": {
+          "1": [10, 12],
+          "2": [21]
+        },
+        "partner_age_from": 24,
+        "partner_age_to": 30
+      }
+    }
+  Notes:
+    - partner_preference_type values: own_religion_only | open_to_all | specific_religions
+    - partner_religion_ids (read) and partner_religion_names (read) are both returned; PATCH body uses ids for partner_religion_ids / partner_caste_preferences (same ids as PATCH /partner-preferences/).
+    - partner_caste_preferences (read): keys are religion_id as string; values are arrays of caste IDs (use GET /profile/partner-preferences/ for religion/caste name-only display).
+    - partner_age_from / partner_age_to optional (nullable, 18–80); validated like section 3a.
 
 PATCH /api/v1/profile/religion/
   Auth: Required (JWT)
-  Body (JSON): { "religion_id", "caste_id", "mother_tongue_id", "partner_religion_preference", "partner_preference_type", "partner_religion_ids", "partner_caste_preference" }
-  Response 200: { "success": true, "data": { ... } }
+  Body (JSON) (all fields optional, partial update):
+    {
+      "religion_id": 1,
+      "caste_id": 10,
+      "mother_tongue_id": 3,
+      "partner_religion_preference": "same_religion_only",
+      "partner_preference_type": "specific_religions",
+      "partner_religion_ids": [1, 2],
+      "partner_caste_preferences": {
+        "1": [10, 12],
+        "2": [21]
+      },
+      "partner_age_from": 24,
+      "partner_age_to": 30
+    }
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "religion_id": 1,
+        "religion": "Hindu",
+        "caste_id": 10,
+        "caste": "Nair",
+        "mother_tongue_id": 3,
+        "mother_tongue": "Malayalam",
+        "partner_religion_preference": "same_religion_only",
+        "partner_preference_type": "specific_religions",
+        "partner_preference_type_label": "Specific religions",
+        "partner_religion_ids": [1, 2],
+        "partner_religion_names": ["Hindu", "Christian"],
+        "partner_caste_preferences": {
+          "1": [10, 12],
+          "2": [21]
+        },
+        "partner_age_from": 24,
+        "partner_age_to": 30
+      }
+    }
+  Error 400 (examples):
+    - Invalid religion_id / caste_id / mother_tongue_id.
+    - partner_preference_type invalid.
+    - partner_religion_ids contains invalid/inactive religion IDs.
+    - partner_caste_preferences contains invalid caste IDs or caste not belonging to religion key.
+    - partner_age_from/partner_age_to out of range or invalid pair (same rules as 3a).
 
---- 3a. Partner Preferences (religion/caste for matches) ---
+--- 3a. Partner Preferences (religion/caste/age for matches) ---
+Content-Type for write: application/json.
+
+  vs GET /api/v1/profile/religion/ (section 3): religion endpoint returns partner preference fields plus own religion/caste; partner_religion_ids are ids; partner_caste_preferences keys are religion ids → caste id lists.
+  This subsection is only partner preference; GET response omits religion ids for partner religions (partner_religion_names only; partner_caste_preferences uses religion name → caste name lists).
+  partner_age_from / partner_age_to are also returned under GET /profile/religion/ (same underlying UserReligion row).
+
 GET /api/v1/profile/partner-preferences/
+  Alias also supported: GET /api/v1/profile/partner-preference/
   Auth: Required (JWT)
-  Returns structured partner preference used to filter matches. If user has no religion record, returns defaults.
-  Response 200: { "success": true, "data": { "partner_preference_type", "partner_religion_ids", "partner_caste_preference" } }
-  partner_preference_type: "own_religion_only" | "open_to_all" | "specific_religions"
-  partner_religion_ids: array of religion IDs (used when type is specific_religions)
-  partner_caste_preference: "any" | "own_caste_only"
+  Returns structured partner preference used by matching/filtering.
+  If the user has no UserReligion row yet, defaults are returned (open_to_all, empty arrays, age null):
+    {
+      "success": true,
+      "data": {
+        "partner_preference_type": "open_to_all",
+        "partner_preference_type_label": "Open to all religions",
+        "partner_religion_names": [],
+        "partner_caste_preferences": {},
+        "partner_age_from": null,
+        "partner_age_to": null
+      }
+    }
+
+
+  Response 200 (GET returns display names; PATCH/POST body still uses religion and caste ids):
+    {
+      "success": true,
+      "data": {
+        "partner_preference_type": "specific_religions",
+        "partner_preference_type_label": "Specific religions",
+        "partner_religion_names": ["Hindu", "Christian"],
+        "partner_age_from": 24,
+        "partner_age_to": 30,
+        "partner_caste_preferences": {
+          "Hindu": ["Nair", "Brahmin"],
+          "Christian": ["Roman Catholic"]
+        }
+      }
+    }
+
+  Fields (read):
+    partner_preference_type_label — human-readable label for partner_preference_type.
+    partner_religion_names — ordered list of religion names (same order as stored partner_religion_ids).
+    partner_caste_preferences — object: keys are religion names; values are lists of caste names for that religion.
+      If an id no longer resolves (inactive/deleted), the raw id may appear as string key or caste fallback.
+
+  partner_preference_type (string):
+    - own_religion_only
+    - open_to_all
+    - specific_religions
+
+  Mode rules (religion/caste):
+    - own_religion_only:
+      - Matching uses the user's own religion from their profile.
+      - partner_religion_ids is ignored/cleared for filtering.
+      - partner_caste_preferences may contain only the key for own religion id (if castes provided).
+      - Own religion must be set before own-religion-only caste rules apply.
+    - open_to_all:
+      - Server clears partner_religion_ids and partner_caste_preferences (they do not constrain matches).
+      - Age fields are not cleared by this mode unless explicitly sent null in PATCH.
+    - specific_religions:
+      - partner_religion_ids must be non-empty and only active master religion IDs.
+      - Keys in partner_caste_preferences must be a subset of partner_religion_ids.
+      - Each caste id must be active and belong to that religion key.
+
+  Age rules (stored; applied automatically on GET /api/v1/matches/):
+    - partner_age_from and partner_age_to are optional (nullable integers).
+    - Allowed range each: 18 to 80 inclusive.
+    - On PATCH, partial update merges with existing values from DB; validation requires
+      partner_age_from <= partner_age_to when both end up non-null after merge.
+    - To clear a bound: send explicit null for that field in the request body.
 
 PATCH /api/v1/profile/partner-preferences/
+POST /api/v1/profile/partner-preferences/
+  Alias also supported: PATCH|POST /api/v1/profile/partner-preference/
   Auth: Required (JWT)
-  Body (JSON): { "partner_preference_type": "own_religion_only"|"open_to_all"|"specific_religions", "partner_religion_ids": [int, ...], "partner_caste_preference": "any"|"own_caste_only" }
-  All fields optional (partial update). When partner_preference_type is "specific_religions", partner_religion_ids must contain valid active religion IDs.
-  Response 200: { "success": true, "data": { "partner_preference_type", "partner_religion_ids", "partner_caste_preference" } }
-  Error 400: Invalid or inactive religion id(s) in partner_religion_ids.
+  Same handler for PATCH and POST ("Set partner preferences").
+  Partial update: all top-level body keys optional; omit a key to leave it unchanged (except cleared by mode).
+
+  Detailed body fields:
+    partner_preference_type (string, optional):
+      - "own_religion_only" | "open_to_all" | "specific_religions"
+
+    partner_religion_ids (array of integers, optional):
+      - Used when partner_preference_type is specific_religions (required non-empty list in that case).
+      - Ignored/cleared server-side when type is open_to_all or own_religion_only for filtering semantics.
+
+    partner_caste_preferences (object, optional):
+      - Keys: religion id as string or number matching master (normalized internally); values: arrays of caste ids.
+      - Example: { "1": [10, 12], "2": [21] }
+
+    partner_age_from (integer or null, optional):
+      - Preferred minimum partner age: 18-80 inclusive, or null to clear stored minimum.
+
+    partner_age_to (integer or null, optional):
+      - Preferred maximum partner age: 18-80 inclusive, or null to clear stored maximum.
+
+  Example: specific religions + caste + age
+    {
+      "partner_preference_type": "specific_religions",
+      "partner_religion_ids": [1, 2],
+      "partner_caste_preferences": {
+        "1": [10, 12],
+        "2": [21]
+      },
+      "partner_age_from": 24,
+      "partner_age_to": 30
+    }
+
+  Example: open_to_all religions + age only
+    {
+      "partner_preference_type": "open_to_all",
+      "partner_age_from": 25,
+      "partner_age_to": 35
+    }
+
+  Example: own religion only + castes for own religion id (replace 1 with actual religion id)
+    {
+      "partner_preference_type": "own_religion_only",
+      "partner_caste_preferences": {
+        "1": [10, 11]
+      }
+    }
+
+  Response 200:
+    Same read shape as GET partner-preferences (success + data with display-name fields described under GET; not ids).
+
+  Error 400 (examples):
+    - Invalid partner_preference_type.
+    - partner_religion_ids missing/empty when type = specific_religions.
+    - partner_religion_ids contains invalid/inactive religion ID.
+    - partner_caste_preferences has invalid key/value shape or key not in partner_religion_ids.
+    - caste does not belong to religion key or is inactive.
+    - partner_age_from / partner_age_to outside 18-80.
+    - partner_age_to less than partner_age_from after merging with saved values on partial PATCH.
 
 --- 4. Personal Details ---
 GET /api/v1/profile/personal/
@@ -3566,25 +4859,86 @@ PATCH /api/v1/profile/personal/
 --- 5. Location Details ---
 GET /api/v1/profile/location/
   Auth: Required (JWT)
-  Response 200: { "success": true, "data": { "country_id", "country", "state_id", "state", "district_id", "district", "city_id", "city", "address" } }
+  Response 200: { "success": true, "data": { "country_id", "country", "state_id", "state", "district_id", "district", "city_id", "city", "address", "horoscope": { ... } } }
   *_id and name pairs; names from master (e.g. country, state, city).
+  "horoscope" block reflects stored birth inputs from UserProfile so the form can repopulate:
+    { "has_horoscope": bool, "birth_time": "HH:MM:SS"|null, "birth_place": string,
+      "birth_latitude": float|null, "birth_longitude": float|null, "birth_timezone": float|null }
+  (Returned even when no location row exists yet.)
 
 PATCH /api/v1/profile/location/
   Auth: Required (JWT)
   Body (JSON): { "country_id": int, "state_id": int, "district_id": int, "city_id": int, "address": string }
-  All optional. IDs must exist in master tables. Response 200: { "success": true, "data": { ... } }
-  Error 400: Invalid country_id, state_id, district_id, or city_id.
+  All optional. IDs must exist in master tables. Accepts the same optional horoscope fields as POST below.
+  Response 200: { "success": true, "data": { ...location..., "horoscope": { ... } } }
+  Error 400: Invalid country_id, state_id, district_id, or city_id; or horoscope validation (see POST).
 
 --- 6. Family Details ---
 GET /api/v1/profile/family/
   Auth: Required (JWT)
-  Response 200: { "success": true, "data": { "father_name", "father_occupation", "mother_name", "mother_occupation", "brothers", "married_brothers", "sisters", "married_sisters", "about_family" } }
-  Empty object {} if never updated.
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "father_name": "Ravi Kumar",
+        "father_status": "Alive",
+        "father_occupation": "Business",
+        "mother_name": "Lakshmi Ravi",
+        "mother_status": "Late",
+        "mother_occupation": "Homemaker",
+        "brothers": 1,
+        "married_brothers": 0,
+        "sisters": 2,
+        "married_sisters": 1,
+        "about_family": "Traditional family with modern values.",
+        "family_type": "Nuclear",
+        "family_status": "Upper Middle Class"
+      }
+    }
+  father_status and mother_status are "" if unset, else "Alive" or "Late".
+  Empty defaults for all string fields if never updated.
 
 PATCH /api/v1/profile/family/
   Auth: Required (JWT)
-  Body (JSON): { "father_name", "father_occupation", "mother_name", "mother_occupation", "brothers": int (≥0), "married_brothers": int (≥0), "sisters": int (≥0), "married_sisters": int (≥0), "about_family": string }
-  All optional. Response 200: { "success": true, "data": { ... } }
+  Body (JSON) (all optional, partial update):
+    {
+      "father_name": "Ravi Kumar",
+      "father_status": "Alive",
+      "father_occupation": "Business",
+      "mother_name": "Lakshmi Ravi",
+      "mother_status": "Late",
+      "mother_occupation": "Homemaker",
+      "brothers": 1,
+      "married_brothers": 0,
+      "sisters": 2,
+      "married_sisters": 1,
+      "about_family": "Traditional family with modern values.",
+      "family_type": "Nuclear",
+      "family_status": "Upper Middle Class"
+    }
+  father_status and mother_status: optional; if set, must be Alive or Late (case-insensitive accepted; stored as Alive or Late).
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "father_name": "Ravi Kumar",
+        "father_status": "Alive",
+        "father_occupation": "Business",
+        "mother_name": "Lakshmi Ravi",
+        "mother_status": "Late",
+        "mother_occupation": "Homemaker",
+        "brothers": 1,
+        "married_brothers": 0,
+        "sisters": 2,
+        "married_sisters": 1,
+        "about_family": "Traditional family with modern values.",
+        "family_type": "Nuclear",
+        "family_status": "Upper Middle Class"
+      }
+    }
+  Error 400 (examples):
+    - father_status / mother_status must be Alive or Late.
+    - brothers / sisters / married_brothers / married_sisters must be non-negative integers.
 
 --- 7. Education & Occupation ---
 GET /api/v1/profile/education/
@@ -3681,27 +5035,56 @@ POST /api/v1/profile/location/
       "state_id": "int (optional, must exist in master)",
       "district_id": "int (optional, must exist in master)",
       "city_id": "int (optional, must exist in master)",
-      "address": "string (optional)"
+      "address": "string (optional)",
+
+      // Optional horoscope fields (see "Horoscope fields" below)
+      "has_horoscope": "bool (default false)",
+      "birth_time": "string HH:MM or HH:MM:SS (alias: time_of_birth, tob)",
+      "birth_place": "string (alias: place_of_birth, pob)",
+      "birth_latitude": "float -90..90 (alias: latitude, lat)",
+      "birth_longitude": "float -180..180 (alias: longitude, lng/lon)",
+      "birth_timezone": "float offset 5.5, or IANA name 'Asia/Kolkata', or '+05:30' (alias: timezone, tz)"
     }
   Response 200: { "success": true, "message": "Location saved." }
-  Error 400: If any provided ID does not exist (e.g. invalid city_id).
+  Error 400: If any provided ID does not exist (e.g. invalid city_id); or horoscope validation (below).
+
+  Horoscope fields (optional; same serializer/aliases as the staff/branch create-profile APIs):
+    - has_horoscope (bool, default false): when true, the backend persists the birth inputs on the
+      member's UserProfile and creates/updates the horoscope_profile (astrology EXE bridge) record.
+    - When has_horoscope=true, the user's date_of_birth (User.dob), birth_time and birth_place are
+      required, else 400 with messages:
+        - "Date of birth is required when has_horoscope is true."
+        - "Birth time is required when has_horoscope is true."
+        - "Birth place is required when has_horoscope is true."
+    - birth_latitude/birth_longitude of (0,0) are treated as missing and resolved from birth_place
+      when possible. birth_timezone defaults to 5.5 (IST) if omitted/unparseable.
+    - The horoscope form's Country/State/District dropdowns are UI helpers only and are NOT stored
+      separately; only birth_place + latitude + longitude + timezone + birth_time are persisted.
+    - No horoscope is calculated at submit time. The bridge record is created with is_calculated=0;
+      the Windows EXE computes pr_rasi/pr_star/... later. Read results via GET /api/v1/astrology/
+      horoscope/me/ (see horoscope_apidoc.txt). If no horoscope keys are sent, location save is
+      unchanged (legacy behavior).
 
 ---
 
 POST /api/v1/profile/religion/
   Auth: Required (JWT)
-  Body (JSON): Religion step and partner preference in one request. Matches are filtered using partner preference.
+  Body (JSON): Religion step and partner preference in one request (onboarding). Matches use stored partner preference fields.
     {
       "religion_id": "int (optional, must exist in master_religion)",
       "caste_id": "int (optional, must exist in master_caste)",
       "mother_tongue_id": "int (optional, must exist in master_mother_tongue)",
       "partner_religion_preference": "string (optional, legacy)",
       "partner_preference_type": "own_religion_only | open_to_all | specific_religions (optional)",
-      "partner_religion_ids": [int, ...] (optional; required when partner_preference_type is specific_religions; valid active religion IDs)",
-      "partner_caste_preference": "any | own_caste_only (optional)"
+      "partner_religion_ids": [int, ...] (optional; required when partner_preference_type is specific_religions; valid active religion IDs),
+      "partner_caste_preferences": "{ \"<religion_id>\": [<caste_id>, ...] } (optional)",
+      "partner_age_from": "int 18..80 (optional, nullable)",
+      "partner_age_to": "int 18..80 (optional, nullable)"
     }
-  Response 200: { "success": true, "message": "Religion saved." }
-  Error 400: Validation error if any ID does not exist or is inactive, or invalid partner_religion_ids.
+  Response 200:
+    { "success": true, "message": "Religion saved." }
+  To read back the saved religion + partner fields (ids and names), call GET /api/v1/profile/religion/.
+  Error 400: Validation error if any ID does not exist or is inactive, or invalid partner_religion_ids / partner_caste_preferences.
 
 ---
 
@@ -4195,16 +5578,68 @@ LIST AVAILABLE PLANS
       }
     }
 
-PLAN PURCHASE API
+PLAN PURCHASE API (Razorpay — recommended)
+  POST /api/v1/plans/order/
+  Auth: Required (JWT).
+  Body (JSON):
+    {
+      "plan_id": 3,
+      "payment_option": "plan_only"
+    }
+  payment_option: "plan_only" (pay plan.price registration fee) or "full" (pay remaining service charge upfront).
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "plan_id": 3,
+        "payment_option": "plan_only",
+        "amount_inr": 1499,
+        "order_id": "order_xxx",
+        "amount": 149900,
+        "currency": "INR",
+        "key_id": "rzp_test_xxx"
+      }
+    }
+  Client opens Razorpay Checkout with order_id, amount, currency, key_id; then calls verify.
+
+  POST /api/v1/plans/verify/
+  Auth: Required (JWT).
+  Body (JSON):
+    {
+      "plan_id": 3,
+      "payment_option": "plan_only",
+      "razorpay_order_id": "order_xxx",
+      "razorpay_payment_id": "pay_xxx",
+      "razorpay_signature": "..."
+    }
+  Verifies HMAC signature, confirms captured payment amount, activates UserPlan and Transaction (payment_method=razorpay).
+  Response 201: same shape as legacy purchase success below.
+
+PAY REMAINING SERVICE (Razorpay)
+  POST /api/v1/plans/pay-remaining-service/order/
+  Auth: Required (JWT). Body: {} or empty.
+  Response 200: { "success": true, "data": { "amount_inr": 13501, "order_id", "amount", "currency", "key_id" } }
+
+  POST /api/v1/plans/pay-remaining-service/verify/
+  Auth: Required (JWT).
+  Body (JSON):
+    {
+      "razorpay_order_id": "order_xxx",
+      "razorpay_payment_id": "pay_xxx",
+      "razorpay_signature": "..."
+    }
+  Response 201: { "success": true, "message": "Remaining service charge paid successfully.", "data": { "transaction_id", "amount_paid", "service_charge_remaining": 0 } }
+
+PLAN PURCHASE API (legacy manual — online methods rejected)
   POST /api/v1/plans/purchase/
   Auth: Required (JWT).
   Body (JSON):
     {
       "plan_id": 3,
-      "payment_method": "razorpay",
+      "payment_method": "manual",
       "payment_option": "plan_only"
     }
-  payment_method: one of "razorpay", "stripe", "upi", "manual".
+  payment_method: "manual" only for direct activation. Online methods (razorpay, stripe, upi) return 400 — use order/verify flow above.
   payment_option (optional, default="plan_only"):
     plan_only — User pays only the plan registration fee (plan.price).
                 The remaining service charge (service_charge - plan.price) can be paid
@@ -4242,13 +5677,14 @@ PLAN PURCHASE API
     }
   Error 400: Invalid plan_id, payment_method or payment_option. Error 401: Unauthorized.
 
-PAY REMAINING SERVICE (for legacy plans with partial payment)
+PAY REMAINING SERVICE (legacy manual — online methods rejected)
   POST /api/v1/plans/pay-remaining-service/
   Auth: Required (JWT).
   Body (JSON):
     {
-      "payment_method": "razorpay"
+      "payment_method": "manual"
     }
+  payment_method: "manual" only. Online methods return 400 — use pay-remaining-service/order and .../verify above.
   Backend: User must have an active UserPlan. Pays any remaining service charge (service_charge - service_charge_paid). Creates Transaction for remaining amount, updates UserPlan.service_charge_paid to full service charge. For new purchases (full payment upfront), remaining is 0.
   Response 201:
     {
@@ -4304,11 +5740,13 @@ Profile visibility: Male → Female only; Female → Male only; Other → both. 
 
 --- Match List API ---
 GET /api/v1/matches/
-  Matches are automatically filtered by the logged-in user's partner religion (and optionally caste) preference:
-  - own_religion_only: only same religion (and same caste if partner_caste_preference is own_caste_only)
+  Matches are automatically filtered by the logged-in user's partner religion/caste preference and stored partner age range:
+  - own_religion_only: same religion; if caste ids are configured in partner_caste_preferences for own religion, matches are restricted to those castes
   - open_to_all: no religion/caste filter from preference
-  - specific_religions: only profiles whose religion is in partner_religion_ids
+  - specific_religions: profiles whose religion is in partner_religion_ids; for religions that have caste ids in partner_caste_preferences, caste filter is applied within that religion
+  - partner_age_from / partner_age_to: when set, profiles are filtered to the stored age range by DOB
   Query params religion_id and caste_id further narrow results (intersection with preference).
+  Query params age_min/age_max also further narrow results in addition to stored age preference.
 
   Query parameters (all optional):
     page          (default 1)
@@ -4325,6 +5763,13 @@ GET /api/v1/matches/
     marital_status (integer, marital_status id)
     profile_with_photo (1, true, yes = only profiles with photo)
     sort_by       (newest | most_relevant | best_match; default newest)
+
+  Ordering (after filters, before pagination; ProfileView is not used in SQL ORDER BY):
+    newest         — created_at descending (newest signups first)
+    best_match     — match score descending
+    most_relevant  — relevance score descending (same model as best_match in DB)
+    Unknown sort value falls back like newest: -created_at.
+  For a home/slider, use GET /api/v1/matches/home-slider/ (not a query param on this URL).
 
   Response 200:
     {
@@ -4357,11 +5802,23 @@ GET /api/v1/matches/
     }
 
   Per profile entry:
-    is_already_viewed — true if this member was already opened as a full profile before (ProfileView exists).
+    is_already_viewed — true if a ProfileView row exists for (viewer=you, profile=that member's UserProfile), e.g. after a full
+      profile open, contact unlock, or POST /api/v1/profiles/{matri_id}/view/.
     is_able_to_view — true if full profile can be opened: is_already_viewed OR plan has remaining profile views (or unlimited). Aligns with GET /api/v1/profiles/{matri_id}/.
     can_view_details — same boolean as is_able_to_view (per entry).
 
   Match list does NOT expose: phone, email, family details, contact number.
+
+--- Match Home Slider API ---
+GET /api/v1/matches/home-slider/
+  Auth: Required (JWT)
+  Same filters and same response 200 shape as GET /api/v1/matches/ (page, limit, search, age_*, height_*, optional FKs,
+  profile_with_photo, etc.), but sort_by is ignored.
+  Ordering: unviewed (no ProfileView) first. Among viewed, by ProfileView.last_viewed_at ascending (least recently
+    shown first; each POST /api/v1/profiles/{matri_id}/view/ or full profile open updates last_viewed_at, so a profile
+    re-shown in the slider moves to the end of the viewed list). Tertiary: member created_at desc; then user id.
+
+  Response 200: Same structure as GET /api/v1/matches/ (total_profiles, page, limit, profiles[] with the same per-profile fields).
 
 --- Filter Options API ---
 GET /api/v1/matches/filters/
@@ -4409,6 +5866,22 @@ GET /api/v1/profiles/{matri_id}/preview/
   Error 400: Cannot view own profile here.
   Error 404: Profile not found.
 
+--- Record profile view (analytics / match ordering) ---
+POST /api/v1/profiles/{matri_id}/view/
+  Auth: Required (JWT)
+  Purpose: Record that the current user opened this member's profile. One ProfileView row per (viewer, profile); each POST
+    updates last_viewed_at so GET /api/v1/matches/home-slider/ can re-order (re-touched profiles sink to the end among
+    already-viewed). Does not consume plan profile-view quota. Combine with full profile or preview as needed.
+  Repeat calls: Each successful POST updates last_viewed_at; safe to call many times for the same matri_id.
+  Path parameter: matri_id (string, e.g. AM100012)
+  Request body: none (no JSON body; send Content-Length: 0 or omit body).
+
+  Success 200:
+    { "success": true }
+
+  Error 400: Cannot view own profile.
+  Error 404: Profile not found (unknown matri_id, not visible, or target has no UserProfile row).
+
 --- Full Profile API (by matri_id) ---
 GET /api/v1/profiles/{matri_id}/full/
   Auth: Required (JWT)
@@ -4419,7 +5892,7 @@ GET /api/v1/profiles/{matri_id}/full/
     - If can_view:
         - Build full profile (includes contact and family).
         - Decrement profile view count via PlanLimitService.consume_profile_view(user).
-        - Create ProfileView record (viewer, viewed_user).
+        - Create or update ProfileView (viewer, profile) and set last_viewed_at (touch); consume on first create only.
         - Refresh plan info so profile_views_remaining reflects the decrement.
     - If cannot view:
         - Return restricted profile (no contact, no family_details).
@@ -4465,17 +5938,30 @@ POST /api/v1/interests/send/
 MY INTERESTS (COMBINED)
 GET /api/v1/interests/my/
   Auth: Required (JWT)
-  Description: Return both sent and received interests for current user (no pagination).
+  Description: Return both sent and received interests for current user (each section paginated separately).
+  Query params:
+    sent_page           (default 1)
+    sent_page_size      (default 10, max 50)
+    sent_limit          (deprecated alias for sent_page_size)
+    received_page       (default 1)
+    received_page_size  (default 10, max 50)
+    received_limit      (deprecated alias for received_page_size)
   Response 200:
     {
       "success": true,
       "data": {
         "sent": {
           "total": N,
+          "page": 1,
+          "page_size": 10,
+          "limit": 10,
           "results": [ <interest_card>, ... ]
         },
         "received": {
           "total": M,
+          "page": 1,
+          "page_size": 10,
+          "limit": 10,
           "results": [ <interest_card>, ... ]
         }
       }
@@ -4485,14 +5971,18 @@ SENT INTERESTS
 GET /api/v1/interests/sent/
   Auth: Required (JWT)
   Query params:
-    page  (default 1)
-    limit (default 10, max 50)
+    page      (default 1)
+    page_size (default 10, max 50)
+    limit     (deprecated alias for page_size; used when page_size is not sent)
   Returns only interests sent by current user, paginated.
   Response 200:
     {
       "success": true,
       "data": {
         "total": N,
+        "page": 1,
+        "page_size": 10,
+        "limit": 10,
         "results": [ <interest_card>, ... ]
       }
     }
@@ -4500,7 +5990,11 @@ GET /api/v1/interests/sent/
 RECEIVED INTERESTS
 GET /api/v1/interests/received/
   Auth: Required (JWT)
-  Same pagination and response format as /sent/, but for interests where current user is receiver.
+  Query params:
+    page      (default 1)
+    page_size (default 10, max 50)
+    limit     (deprecated alias for page_size; used when page_size is not sent)
+  Same response format as /sent/, but for interests where current user is receiver.
 
 RESPOND TO INTEREST
 POST /api/v1/interests/respond/
@@ -4551,10 +6045,18 @@ Interest card fields (for all list responses):
 GET /api/v1/chat/list/
   Auth: Required (JWT)
   Description: Returns all conversations for the current user (chat list for sidebar).
+  Query params:
+    page      (default 1)
+    page_size (default 20, max 100)
+    limit     (deprecated alias for page_size; used when page_size is not sent)
   Response 200:
     {
       "success": true,
       "data": {
+        "total": 12,
+        "page": 1,
+        "page_size": 20,
+        "limit": 20,
         "conversations": [
           {
             "conversation_id": 1,
@@ -4627,13 +6129,13 @@ POST /api/v1/contact/unlock/
   Logic:
     - If matri_id is missing: 400 "matri_id is required."
     - If plan expired or no active plan: 403 with standard "Your plan expired" response.
-    - If profile not found: 404 "Profile not found."
+    - If profile not found (unknown matri_id) or target has no UserProfile: 404 "Profile not found."
     - If user tries to unlock their own contact: 400 "Cannot view your own contact details."
     - Call PlanLimitService.can_view_contact(user):
         - If False: 403 "Upgrade plan to view contact".
         - If True:
-            - If there is no existing ProfileView for (viewer, target) and PlanLimitService.can_view_profile(user) is False: 403 "Upgrade plan to view profile" (first-time unlock requires a profile view credit; opening full profile first counts as viewed).
-            - Else, in one transaction: PlanLimitService.consume_contact_view(user). If no ProfileView row existed yet: ProfileView.get_or_create(viewer, viewed_user) and PlanLimitService.consume_profile_view(user) only when the row was newly created (same rules as GET full profile).
+            - If there is no existing ProfileView for (viewer, target's UserProfile) and PlanLimitService.can_view_profile(user) is False: 403 "Upgrade plan to view profile" (first-time unlock requires a profile view credit; opening full profile first counts as viewed).
+            - Else, in one transaction: PlanLimitService.consume_contact_view(user). If no ProfileView row existed yet: ProfileView.get_or_create for (viewer, profile = target's UserProfile) and PlanLimitService.consume_profile_view(user) only when the row was newly created (same rules as GET full profile).
     - Success response includes full profile payload and is_viewed_by_me: true so preview/full endpoints stay consistent.
   Success 200:
     {
@@ -4676,7 +6178,7 @@ POST /api/v1/chat/start/
 
 --- Plan limit logic ---
   PlanLimitService: can_view_profile, can_send_interest, can_chat, can_view_contact. Each action decrements the corresponding counter (profile_views_used, interests_used, chat_used, contact_views_used).
-  View full profile → decrement profile_views_used; create ProfileView record.
+  View full profile → decrement profile_views_used; create or attach ProfileView (viewer, UserProfile) record.
   Send interest → decrement interests_used.
   Chat (initiation) → decrement chat_used (call when user starts chat; not done by permission API).
   View contact → decrement contact_views_used.
@@ -4753,14 +6255,16 @@ POST /api/v1/wishlist/toggle/
 GET /api/v1/wishlist/
   Auth: Required (JWT)
   Query params:
-    page  (default 1)
-    limit (default 10, max 50)
+    page      (default 1)
+    page_size (default 10, max 50)
+    limit     (deprecated alias for page_size; used when page_size is not sent)
   Response 200:
     {
       "success": true,
       "data": {
         "total": 3,
         "page": 1,
+        "page_size": 10,
         "limit": 10,
         "profiles": [
           {
@@ -4957,6 +6461,45 @@ Validation rules/messages:
       "Story is already published"
   - Only one featured story is allowed at a time.
     When a story is featured, previous featured story is automatically unfeatured.
+
+--- PUBLIC SUCCESS STORIES (Website) ---
+GET /api/v1/website/success-stories/
+  Auth: None
+  Query params:
+    page (optional): page number (1-based; default 1)
+  Pagination: page size 20 (Django REST framework PageNumberPagination; same as other list APIs in this project).
+  Returns:
+    - status = published
+    - created_by = admin user (role admin), not staff/branch
+  Ordering: featured first, then newest first.
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "count": 45,
+        "next": "http://host/api/v1/website/success-stories/?page=2",
+        "previous": null,
+        "stories": [
+          {
+            "id": 7,
+            "couple_name_1": "Arun",
+            "couple_name_2": "Meera",
+            "couple_names": "Arun & Meera",
+            "wedding_date": "2026-01-15",
+            "location": "Kochi",
+            "couple_photo": "http://host/media/success_stories/arun_meera.jpg",
+            "description": "Their success story text...",
+            "status": "published",
+            "is_featured": true,
+            "views_count": 128,
+            "created_at": "2026-03-23T12:00:00Z"
+          }
+        ]
+      }
+    }
+  Notes:
+    - last page: "next" is null; first page: "previous" is null
+    - invalid/empty page may return 404 (DRF default)
 
 --- LIST SUCCESS STORIES ---
 GET /api/v1/admin/success-stories/
@@ -5290,6 +6833,54 @@ GET /api/v1/admin/reports/plan-popularity/
       }
     }
   Error 400: invalid dates
+
+--- MOBILE APP CONFIG (Public) ---
+GET /api/v1/website/app-config/
+  Auth: None
+  Description: Token-less endpoint for mobile apps to read version and force-update flags on launch.
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "android_version": "1.2.0",
+        "ios_version": "1.2.0",
+        "android_force_update": false,
+        "ios_force_update": true,
+        "updated_at": "2026-06-24T10:00:00Z"
+      }
+    }
+  Notes:
+    - Mobile clients compare their installed build against the platform-specific version field.
+    - When force_update is true for a platform, the app should block usage until updated.
+
+--- MOBILE APP CONFIG (Admin) ---
+GET /api/v1/admin/app-config/
+  Auth: Required (Admin JWT, super-admin role only)
+  Response 200: Same data shape as public GET /api/v1/website/app-config/
+
+PATCH /api/v1/admin/app-config/
+  Auth: Required (Admin JWT, super-admin role only)
+  Body (partial update — any subset of fields):
+    {
+      "android_version": "1.3.0",
+      "ios_version": "1.3.0",
+      "android_force_update": false,
+      "ios_force_update": true
+    }
+  Response 200:
+    {
+      "success": true,
+      "data": {
+        "android_version": "1.3.0",
+        "ios_version": "1.3.0",
+        "android_force_update": false,
+        "ios_force_update": true,
+        "updated_at": "2026-06-24T11:00:00Z"
+      }
+    }
+  Error 400: empty version string
+  Error 401: missing/invalid token
+  Error 403: non-admin panel role (staff, branch manager)
 
 ================================================================================
 END OF API DOCUMENTATION

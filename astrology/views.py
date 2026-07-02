@@ -1,19 +1,16 @@
 from decimal import Decimal
 from urllib.parse import urlencode
 
-from django.core.cache import cache
+from django.conf import settings
 from django.db import transaction as db_transaction
-from django.db.models import Exists, OuterRef, Q
 from django.http import HttpResponse
-from django.shortcuts import get_object_or_404
+from django.template.loader import render_to_string
 from django.urls import reverse
-from django.utils import timezone
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.models import User
 from profiles.models import UserProfile
 
 from plans.models import Transaction
@@ -25,22 +22,15 @@ from plans.services import (
     plan_expired_response,
 )
 
-from .models import AstrologyPdfCredit, Horoscope
+from .jathagam import generate_pdf
+from .models import AstrologyPdfCredit
 from .serializers import (
     AstrologyPdfOrderSerializer,
     AstrologyPdfVerifySerializer,
-    BirthDetailCandidateSerializer,
-    HoroscopeGenerateRequestSerializer,
-    HoroscopeSerializer,
+    HoroscopeProfilePublicSerializer,
+    HoroscopeProfileSerializer,
     PoruthamCheckRequestSerializer,
-    PoruthamResultSerializer,
 )
-from .services.chart_service import generate_chart_image
-from .services.generate_ui_service import build_match_ui, build_person_card
-from .services.match_ui_copy import generate_ui_config
-from .services.horoscope_service import generate_horoscope_payload
-from .services.jathakam_pdf_service import build_jathakam_pdf
-from .services.match_report_service import build_match_report_pdf
 from .services.razorpay_pdf_orders import (
     RazorpayApiError,
     RazorpayNotConfiguredError,
@@ -51,78 +41,14 @@ from .services.razorpay_pdf_orders import (
     transaction_type_for_product,
     verify_payment_signature,
 )
-from .services.thalakuri_pdf_service import build_thalakuri_pdf
-from .services.porutham_service import calculate_porutham
+from .horoscope_api import horoscope_fetch_payload, horoscope_not_found_response
 from .services.public_url_signing import (
-    sign_chart_access,
     sign_match_report_access,
     sign_pdf_credit_access,
-    verify_chart_access,
-    verify_match_report_access,
+    sign_thalakuri_demo_access,
     verify_pdf_credit_access,
+    verify_thalakuri_demo_access,
 )
-from .services.utils import build_birth_input_hash
-
-
-def _profile_birth_inputs(profile: UserProfile):
-    dob = getattr(profile.user, 'dob', None)
-    tob = getattr(profile, 'time_of_birth', None)
-    pob = getattr(profile, 'place_of_birth', '')
-    if not dob or not tob or not pob:
-        return None
-    return dob, tob, pob
-
-
-def _create_or_update_horoscope(profile: UserProfile):
-    birth_inputs = _profile_birth_inputs(profile)
-    if not birth_inputs:
-        raise ValueError('Profile birth details are incomplete.')
-
-    dob, tob, pob = birth_inputs
-    payload = generate_horoscope_payload(dob, tob, pob)
-    horoscope, _ = Horoscope.objects.update_or_create(
-        profile=profile,
-        defaults=payload,
-    )
-    return horoscope
-
-
-def _resolve_horoscope_for_profile(profile: UserProfile) -> Horoscope:
-    """
-    Load stored horoscope or create/refresh from profile birth inputs.
-    Raises ValueError('Birth details not available.') if no row exists and inputs are incomplete.
-    """
-    horoscope = Horoscope.objects.filter(profile=profile).first()
-    birth_inputs = _profile_birth_inputs(profile)
-    if horoscope is None:
-        if not birth_inputs:
-            raise ValueError('Birth details not available.')
-        return _create_or_update_horoscope(profile)
-    if birth_inputs:
-        dob, tob, pob = birth_inputs
-        current_hash = build_birth_input_hash(dob, tob, pob)
-        if horoscope.birth_input_hash != current_hash:
-            return _create_or_update_horoscope(profile)
-    return horoscope
-
-
-def _chart_absolute_url(request, profile_id: int, style: str = 'south') -> str:
-    rel = reverse('astrology:horoscope_chart', kwargs={'profile_id': profile_id})
-    query = urlencode({
-        'sig': sign_chart_access(profile_id),
-        'style': style,
-    })
-    return request.build_absolute_uri(f'{rel}?{query}')
-
-
-def _match_report_absolute_url(request, bride_matri_id: str, groom_matri_id: str) -> str:
-    rel = reverse('astrology:match_report')
-    query = urlencode({
-        'bride_matri_id': bride_matri_id,
-        'groom_matri_id': groom_matri_id,
-        'sig': sign_match_report_access(bride_matri_id, groom_matri_id),
-    })
-    return request.build_absolute_uri(f'{rel}?{query}')
 
 
 def _pdf_public_download_url(request, credit: AstrologyPdfCredit) -> str:
@@ -147,250 +73,140 @@ def _astrology_pdf_verify_success_data(
     }
 
 
-def _chart_request_allowed(request, profile_id: int) -> bool:
-    sig = request.query_params.get('sig', '')
-    if verify_chart_access(sig, profile_id):
-        return True
-    user = getattr(request, 'user', None)
-    return bool(user and user.is_authenticated)
+def get_purchased_pdf_credit(user, product: str) -> AstrologyPdfCredit | None:
+    """Latest successful PDF purchase credit for unlimited re-download."""
+    return (
+        AstrologyPdfCredit.objects.filter(
+            user=user,
+            product=product,
+            transaction__payment_status=Transaction.STATUS_SUCCESS,
+        )
+        .select_related('transaction')
+        .order_by('-created_at')
+        .first()
+    )
 
 
-def _match_report_request_allowed(request, bride_mid: str, groom_mid: str) -> bool:
-    sig = request.query_params.get('sig', '')
-    if verify_match_report_access(sig, bride_mid, groom_mid):
-        return True
-    user = getattr(request, 'user', None)
-    return bool(user and user.is_authenticated)
-
-
-def _horoscope_summary(horoscope: Horoscope) -> dict:
+def _already_purchased_order_payload(
+    request, credit: AstrologyPdfCredit, *, price
+) -> dict:
     return {
-        'rasi': horoscope.rasi,
-        'nakshatra': horoscope.nakshatra,
-        'nakshatra_pada': horoscope.nakshatra_pada,
-        'gana': horoscope.gana,
+        'already_purchased': True,
+        'product': credit.product,
+        'price_inr': float(price),
+        'credit_id': credit.pk,
+        'download_url': _pdf_public_download_url(request, credit),
+        'amount': amount_paise(credit.product),
+        'currency': 'INR',
     }
 
 
-def _current_user_profile_pk(user) -> int | None:
-    return UserProfile.objects.filter(user=user).values_list('pk', flat=True).first()
+def _thalakuri_pdf_http_response(hp) -> HttpResponse:
+    from .thalakkuri_calc import generate_thalakkuri_pdf
+
+    gender = getattr(getattr(hp, 'user', None), 'gender', None)
+    content, fmt = generate_thalakkuri_pdf(hp, gender=gender)
+    name = f"thalakkuri_{hp.pr_name}_{hp.pr_dob}".replace(' ', '_')
+    ct = 'application/pdf' if fmt == 'pdf' else 'text/html'
+    resp = HttpResponse(content, content_type=ct)
+    resp['Content-Disposition'] = f'attachment; filename="{name}.pdf"'
+    return resp
 
 
-def _generate_is_self_only(request, matri_id: str, partner_mid: str) -> bool:
-    owner = (getattr(request.user, 'matri_id', None) or '').strip()
-    p = (partner_mid or '').strip()
-    return (matri_id == owner) and not (p and p != matri_id)
+def _pdf_download_error_http(
+    message: str,
+    *,
+    status_code: int = 400,
+    title: str = "Download unavailable",
+) -> HttpResponse:
+    """Browser-friendly HTML popup for signed PDF download failures (not raw JSON)."""
+    html = render_to_string(
+        'astrology/pdf_download_error.html',
+        {
+            'title': title,
+            'message': message,
+        },
+    )
+    return HttpResponse(html, content_type='text/html; charset=utf-8', status=status_code)
 
 
-class GenerateHoroscopeView(APIView):
-    permission_classes = [IsAuthenticated]
+class HoroscopeProfileMeView(APIView):
+    """GET /api/v1/astrology/horoscope/me/"""
 
-    def post(self, request):
-        serializer = HoroscopeGenerateRequestSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        matri_id = serializer.validated_data['matri_id'].strip()
-        partner_mid_raw = (serializer.validated_data.get('partner_matri_id') or '').strip()
-        if not _generate_is_self_only(request, matri_id, partner_mid_raw):
-            if get_user_plan_status(request.user) != 'active':
-                return Response(
-                    plan_expired_response(request.user),
-                    status=status.HTTP_403_FORBIDDEN,
-                )
-
-        user = get_object_or_404(User.objects.filter(is_active=True), matri_id=matri_id)
-        UserProfile.objects.get_or_create(user=user, defaults={})
-        profile = UserProfile.objects.select_related('user').get(user=user)
-        try:
-            horoscope = _create_or_update_horoscope(profile)
-        except ValueError as exc:
-            return Response(
-                {'success': False, 'error': {'code': 400, 'message': str(exc)}},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        horoscope = Horoscope.objects.select_related('profile__user').get(pk=horoscope.pk)
-
-        data = dict(HoroscopeSerializer(horoscope).data)
-        data['chart_url'] = _chart_absolute_url(request, profile.pk)
-        data['partner_chart_url'] = None
-        data['match_report_pdf_url'] = None
-        data['primary'] = build_person_card(profile, horoscope, data['chart_url'])
-        data['partner'] = None
-        data['match'] = None
-        data['ui_config'] = generate_ui_config()
-        data['title'] = 'Horoscope'
-        data['subtitle'] = None
-
-        partner_mid = partner_mid_raw
-        if partner_mid and partner_mid != matri_id:
-            try:
-                partner_user = User.objects.get(matri_id=partner_mid, is_active=True)
-            except User.DoesNotExist:
-                partner_user = None
-            if partner_user:
-                UserProfile.objects.get_or_create(user=partner_user, defaults={})
-                partner_profile = UserProfile.objects.select_related('user').get(user=partner_user)
-                try:
-                    _create_or_update_horoscope(partner_profile)
-                except ValueError:
-                    pass
-                partner_h = (
-                    Horoscope.objects.filter(profile=partner_profile)
-                    .select_related('profile__user')
-                    .first()
-                )
-                if partner_h:
-                    allowed, _rem = can_horoscope_match(request.user)
-                    if not allowed:
-                        return Response(
-                            horoscope_quota_exhausted_response(),
-                            status=status.HTTP_403_FORBIDDEN,
-                        )
-                    data['partner_chart_url'] = _chart_absolute_url(request, partner_profile.pk)
-                    pg = getattr(profile.user, 'gender', '') or ''
-                    og = getattr(partner_profile.user, 'gender', '') or ''
-                    if pg == 'F' and og == 'M':
-                        bride_mid, groom_mid = matri_id, partner_mid
-                    elif pg == 'M' and og == 'F':
-                        bride_mid, groom_mid = partner_mid, matri_id
-                    else:
-                        bride_mid, groom_mid = matri_id, partner_mid
-                    data['match_report_pdf_url'] = _match_report_absolute_url(
-                        request, bride_mid, groom_mid
-                    )
-                    data['partner'] = build_person_card(
-                        partner_profile, partner_h, data['partner_chart_url']
-                    )
-                    data['match'] = build_match_ui(
-                        profile, partner_profile, horoscope, partner_h
-                    )
-                    data['title'] = 'Marriage Compatibility Report'
-                    data['subtitle'] = (
-                        f"{data['match']['bride_matri_id']} vs {data['match']['groom_matri_id']}"
-                    )
-                    consume_horoscope_match(request.user)
-
-        return Response({'success': True, 'data': data}, status=status.HTTP_200_OK)
-
-
-class BirthDetailCandidatesListView(APIView):
-    """
-    GET /api/v1/astrology/birth-detail-candidates/
-    Lists other active members with complete birth inputs (DOB + time_of_birth + place_of_birth),
-    same rule as horoscope generation. Excludes sensitive fields.
-    """
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        from .models import HoroscopeProfile
+
+        try:
+            hp = HoroscopeProfile.objects.get(user=request.user)
+        except HoroscopeProfile.DoesNotExist:
+            return Response(horoscope_not_found_response())
+        return Response(
+            horoscope_fetch_payload(
+                hp,
+                serializer_class=HoroscopeProfileSerializer,
+            )
+        )
+
+
+class HoroscopeProfileDetailView(APIView):
+    """GET /api/v1/astrology/horoscope/<uuid:user_id>/"""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, user_id):
+        from .models import HoroscopeProfile
+
         if get_user_plan_status(request.user) != 'active':
             return Response(
                 plan_expired_response(request.user),
                 status=status.HTTP_403_FORBIDDEN,
             )
-        horoscope_exists = Horoscope.objects.filter(profile_id=OuterRef('pk'))
-        qs = (
-            UserProfile.objects.select_related('user')
-            .annotate(stored_horoscope_exists=Exists(horoscope_exists))
-            .filter(
-                user__is_active=True,
-                user__dob__isnull=False,
-                time_of_birth__isnull=False,
-            )
-            .exclude(user=request.user)
-            .exclude(place_of_birth='')
-        )
-
-        all_genders = (request.query_params.get('all_genders') or '').strip().lower() in (
-            '1',
-            'true',
-            'yes',
-        )
-        if not all_genders:
-            gender = getattr(request.user, 'gender', None)
-            if gender == 'M':
-                qs = qs.filter(user__gender='F')
-            elif gender == 'F':
-                qs = qs.filter(user__gender='M')
-
-        search = (request.query_params.get('search') or '').strip()
-        if search:
-            qs = qs.filter(
-                Q(user__matri_id__icontains=search) | Q(user__name__icontains=search)
-            )
-
-        qs = qs.order_by('-user__created_at')
-
         try:
-            page = max(1, int(request.query_params.get('page', 1)))
-        except (TypeError, ValueError):
-            page = 1
-        try:
-            limit = max(1, min(50, int(request.query_params.get('limit', 10))))
-        except (TypeError, ValueError):
-            limit = 10
-
-        total = qs.count()
-        start = (page - 1) * limit
-        page_qs = qs[start : start + limit]
-        ser = BirthDetailCandidateSerializer(page_qs, many=True)
+            hp = HoroscopeProfile.objects.get(user_id=user_id)
+        except HoroscopeProfile.DoesNotExist:
+            return Response(horoscope_not_found_response())
         return Response(
-            {
-                'success': True,
-                'data': {
-                    'total': total,
-                    'page': page,
-                    'limit': limit,
-                    'results': ser.data,
-                },
-            },
-            status=status.HTTP_200_OK,
+            horoscope_fetch_payload(
+                hp,
+                serializer_class=HoroscopeProfilePublicSerializer,
+            )
         )
 
 
-class HoroscopeDetailView(APIView):
+class UpdateBirthCoordinatesView(APIView):
+    """PATCH /api/v1/astrology/birth-coordinates/"""
+
     permission_classes = [IsAuthenticated]
 
-    def get(self, request, profile_id):
-        profile = get_object_or_404(UserProfile.objects.select_related('user'), pk=profile_id)
-        if profile.user_id != request.user.id and get_user_plan_status(request.user) != 'active':
-            return Response(
-                plan_expired_response(request.user),
-                status=status.HTTP_403_FORBIDDEN,
-            )
+    def patch(self, request):
         try:
-            horoscope = _resolve_horoscope_for_profile(profile)
-        except ValueError as exc:
+            lat = float(request.data.get('latitude'))
+            lon = float(request.data.get('longitude'))
+        except (TypeError, ValueError):
             return Response(
-                {'success': False, 'error': {'code': 400, 'message': str(exc)}},
+                {'success': False, 'error': {'code': 400, 'message': 'Invalid coordinates.'}},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        return Response({'success': True, 'data': HoroscopeSerializer(horoscope).data}, status=status.HTTP_200_OK)
-
-
-class HoroscopeMeView(APIView):
-    """
-    GET /api/v1/astrology/horoscope/me/
-    Current user's full horoscope (including grahanila) plus signed chart_url.
-    """
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request):
-        UserProfile.objects.get_or_create(user=request.user, defaults={})
-        profile = UserProfile.objects.select_related('user').get(user=request.user)
-        try:
-            horoscope = _resolve_horoscope_for_profile(profile)
-        except ValueError as exc:
+        if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
             return Response(
-                {'success': False, 'error': {'code': 400, 'message': str(exc)}},
+                {
+                    'success': False,
+                    'error': {'code': 400, 'message': 'Coordinates out of range.'},
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        data = dict(HoroscopeSerializer(horoscope).data)
-        style = request.query_params.get('style', 'south')
-        data['chart_url'] = _chart_absolute_url(request, profile.pk, style=style)
-        return Response({'success': True, 'data': data}, status=status.HTTP_200_OK)
+        profile, _ = UserProfile.objects.get_or_create(user=request.user, defaults={})
+        profile.birth_latitude = lat
+        profile.birth_longitude = lon
+        profile.save(update_fields=['birth_latitude', 'birth_longitude', 'updated_at'])
+        return Response({'success': True, 'data': {'latitude': lat, 'longitude': lon}})
 
 
 class PoruthamCheckView(APIView):
+    """POST /api/v1/astrology/porutham/"""
+
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
@@ -407,148 +223,268 @@ class PoruthamCheckView(APIView):
             )
         serializer = PoruthamCheckRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        bride = Horoscope.objects.filter(profile_id=serializer.validated_data['bride_id']).first()
-        groom = Horoscope.objects.filter(profile_id=serializer.validated_data['groom_id']).first()
-        if not bride or not groom:
-            return Response(
-                {'success': False, 'error': {'code': 400, 'message': 'Bride or groom horoscope not found.'}},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        result = calculate_porutham(bride, groom)
-        consume_horoscope_match(request.user)
-        return Response(
-            {'success': True, 'data': PoruthamResultSerializer(result).data},
-            status=status.HTTP_200_OK,
-        )
 
+        from django.contrib.auth import get_user_model
 
-class HoroscopeChartView(APIView):
-    permission_classes = [AllowAny]
+        from .models import HoroscopeProfile, PoruthamResult
+        from .porutham import calculate_porutham
 
-    def get(self, request, profile_id):
-        if not _chart_request_allowed(request, profile_id):
+        User = get_user_model()
+        matri_id = serializer.validated_data['matri_id']
+        partner_matri_id = serializer.validated_data['partner_matri_id']
+
+        try:
+            user = User.objects.get(matri_id=matri_id)
+            partner = User.objects.get(matri_id=partner_matri_id)
+        except User.DoesNotExist:
             return Response(
-                {
-                    'success': False,
-                    'error': {
-                        'code': 401,
-                        'message': 'Authentication credentials were not provided or signature is invalid/expired.',
-                    },
-                },
-                status=status.HTTP_401_UNAUTHORIZED,
-            )
-        sig = request.query_params.get('sig', '')
-        if not verify_chart_access(sig, profile_id) and request.user.is_authenticated:
-            my_pk = _current_user_profile_pk(request.user)
-            if my_pk != profile_id and get_user_plan_status(request.user) != 'active':
-                return Response(
-                    plan_expired_response(request.user),
-                    status=status.HTTP_403_FORBIDDEN,
-                )
-        style = request.query_params.get('style', 'south')
-        profile = get_object_or_404(UserProfile, pk=profile_id)
-        horoscope = (
-            Horoscope.objects.filter(profile=profile)
-            .select_related('profile__user')
-            .first()
-        )
-        if not horoscope:
-            return Response(
-                {'success': False, 'error': {'code': 404, 'message': 'Horoscope not found.'}},
+                {'success': False, 'error': {'code': 404, 'message': 'User not found.'}},
                 status=status.HTTP_404_NOT_FOUND,
             )
-        cache_key = f'astrology_chart:{profile_id}:{style}:{horoscope.updated_at.isoformat()}'
-        png_bytes = cache.get(cache_key)
-        if png_bytes is None:
-            png_bytes = generate_chart_image(
-                horoscope.grahanila,
-                style=style,
-                nakshatra_en=horoscope.nakshatra,
-                gender_code=getattr(horoscope.profile.user, 'gender', None),
-            )
-            cache.set(cache_key, png_bytes, timeout=60 * 60)
-        return HttpResponse(png_bytes, content_type='image/png')
 
+        # Porutham requires a bride (female) and a groom (male). Map the two
+        # users to those roles by gender, defaulting to requester=bride.
+        if user.gender == 'M' or partner.gender == 'F':
+            bride_user, groom_user = partner, user
+        else:
+            bride_user, groom_user = user, partner
 
-class MatchReportPdfView(APIView):
-    permission_classes = [AllowAny]
-
-    def get(self, request):
-        bride_mid = request.query_params.get('bride_matri_id', '').strip()
-        groom_mid = request.query_params.get('groom_matri_id', '').strip()
-        if not bride_mid or not groom_mid:
+        try:
+            bride_hp = bride_user.horoscope_profile
+            groom_hp = groom_user.horoscope_profile
+        except HoroscopeProfile.DoesNotExist:
             return Response(
                 {
                     'success': False,
                     'error': {
                         'code': 400,
-                        'message': 'Query params bride_matri_id and groom_matri_id are required.',
+                        'message': 'Horoscope not found for one or both profiles.',
                     },
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if not _match_report_request_allowed(request, bride_mid, groom_mid):
+        if not bride_hp.is_exe_done() or not groom_hp.is_exe_done():
             return Response(
                 {
                     'success': False,
                     'error': {
-                        'code': 401,
-                        'message': 'Authentication credentials were not provided or signature is invalid/expired.',
+                        'code': 400,
+                        'message': 'Horoscope not available. It may not have been generated or the Horoscope option was not selected.',
                     },
-                },
-                status=status.HTTP_401_UNAUTHORIZED,
-            )
-
-        sig = request.query_params.get('sig', '')
-        if not verify_match_report_access(sig, bride_mid, groom_mid):
-            if request.user.is_authenticated:
-                if get_user_plan_status(request.user) != 'active':
-                    return Response(
-                        plan_expired_response(request.user),
-                        status=status.HTTP_403_FORBIDDEN,
-                    )
-
-        try:
-            bride_user = User.objects.get(matri_id=bride_mid, is_active=True)
-            groom_user = User.objects.get(matri_id=groom_mid, is_active=True)
-        except User.DoesNotExist:
-            return Response(
-                {'success': False, 'error': {'code': 404, 'message': 'User not found for matri_id.'}},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-
-        bride_profile = UserProfile.objects.filter(user=bride_user).first()
-        groom_profile = UserProfile.objects.filter(user=groom_user).first()
-        if not bride_profile or not groom_profile:
-            return Response(
-                {'success': False, 'error': {'code': 404, 'message': 'Profile not found.'}},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-
-        bride_h = Horoscope.objects.filter(profile=bride_profile).first()
-        groom_h = Horoscope.objects.filter(profile=groom_profile).first()
-        if not bride_h or not groom_h:
-            return Response(
-                {
-                    'success': False,
-                    'error': {'code': 400, 'message': 'Horoscope missing for bride or groom.'},
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        porutham_result = calculate_porutham(bride_h, groom_h)
-        pdf_bytes = build_match_report_pdf(
-            bride_mid,
-            groom_mid,
-            _horoscope_summary(bride_h),
-            _horoscope_summary(groom_h),
-            porutham_result,
+        result = calculate_porutham(bride_hp, groom_hp)
+
+        PoruthamResult.objects.update_or_create(
+            bride=bride_user,
+            groom=groom_user,
+            defaults={
+                'dinam': result['dinam'],
+                'ganam': result['ganam'],
+                'mahendra': result['mahendra'],
+                'sthree_deerga': result['sthree_deerga'],
+                'yoni': result['yoni'],
+                'rasi': result['rasi'],
+                'rasyadhipam': result['rasyadhipam'],
+                'vasyam': result['vasyam'],
+                'rajju_dosham': result['rajju_dosham'],
+                'vedha_dosham': result['vedha_dosham'],
+                'chovva_dosham': result['chovva_dosham'],
+                'dasa_sandhi': result['dasa_sandhi'],
+                'bride_papatha': result['bride_papatha'],
+                'groom_papatha': result['groom_papatha'],
+                'total_porutham_count': result['total_porutham_count'],
+                'uthamam_count': result['uthamam_count'],
+                'madhyamam_count': result['madhyamam_count'],
+                'adhamam_count': result['adhamam_count'],
+                'has_dosha': result['has_dosha'],
+                'overall_result': result['overall_result'],
+            },
         )
-        filename = f'MatchReport_{bride_mid}_{groom_mid}.pdf'.replace(' ', '')
-        response = HttpResponse(pdf_bytes, content_type='application/pdf')
-        response['Content-Disposition'] = f'inline; filename="{filename}"'
-        return response
+
+        consume_horoscope_match(request.user)
+
+        from django.core.exceptions import ObjectDoesNotExist
+
+        from core.media import absolute_media_url
+
+        def _profile_photo(user):
+            try:
+                photos = user.user_photos
+            except ObjectDoesNotExist:
+                return None
+            return (
+                absolute_media_url(request, photos.profile_photo)
+                or photos.profile_photo_url
+                or None
+            )
+
+        def _place_of_birth(user):
+            profile = getattr(user, 'user_profile', None)
+            return (getattr(profile, 'place_of_birth', '') or '').strip()
+
+        def _grahanila_horoscope_payload(hp, user):
+            payload = HoroscopeProfilePublicSerializer(hp).data
+            payload['pr_dob'] = hp.pr_dob.isoformat() if hp.pr_dob else None
+            payload['pr_tob'] = hp.pr_tob.isoformat() if hp.pr_tob else None
+            payload['place_of_birth'] = _place_of_birth(user)
+            return payload
+
+        # Downloadable PDF match report URL for this exact bride/groom pair.
+        # Signed so the link works without a JWT in the browser.
+        report_rel = reverse('astrology:match_report_me')
+        report_sig = sign_match_report_access(
+            bride_user.matri_id, groom_user.matri_id
+        )
+        report_query = urlencode(
+            {
+                'matri_id': bride_user.matri_id,
+                'partner_matri_id': groom_user.matri_id,
+                'sig': report_sig,
+            }
+        )
+        result['match_report_url'] = request.build_absolute_uri(
+            f'{report_rel}?{report_query}'
+        )
+
+        # Both partners' grahanila (planetary charts), placed below porutham.
+        result['grahanila'] = {
+            'bride': {
+                'matri_id': bride_user.matri_id,
+                'name': bride_user.name,
+                'gender': bride_user.gender,
+                'profile_photo': _profile_photo(bride_user),
+                'horoscope': _grahanila_horoscope_payload(bride_hp, bride_user),
+            },
+            'groom': {
+                'matri_id': groom_user.matri_id,
+                'name': groom_user.name,
+                'gender': groom_user.gender,
+                'profile_photo': _profile_photo(groom_user),
+                'horoscope': _grahanila_horoscope_payload(groom_hp, groom_user),
+            },
+        }
+
+        return Response({'success': True, 'data': result}, status=status.HTTP_200_OK)
+
+
+class MatchReportMeView(APIView):
+    """GET /api/v1/astrology/match-report/?matri_id=&partner_matri_id=&sig=
+
+    Public, signature-verified porutham match report download (no JWT needed).
+    The signed link is produced by the porutham endpoint.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        from profiles.models import UserPhotos
+
+        from .match_report import generate_match_report_pdf
+        from .models import HoroscopeProfile
+        from .services.public_url_signing import verify_match_report_access
+
+        own_matri_id = (request.query_params.get('matri_id') or '').strip()
+        partner_matri_id = (request.query_params.get('partner_matri_id') or '').strip()
+        sig = (request.query_params.get('sig') or '').strip()
+        if not own_matri_id or not partner_matri_id:
+            return Response(
+                {
+                    'success': False,
+                    'error': {
+                        'code': 400,
+                        'message': 'matri_id and partner_matri_id are required.',
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not verify_match_report_access(sig, own_matri_id, partner_matri_id):
+            return Response(
+                {
+                    'success': False,
+                    'error': {'code': 403, 'message': 'Invalid or expired link.'},
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        from django.contrib.auth import get_user_model
+
+        User = get_user_model()
+        user = User.objects.filter(matri_id__iexact=own_matri_id).first()
+        partner = User.objects.filter(matri_id__iexact=partner_matri_id).first()
+        if not user:
+            return Response(
+                {'success': False, 'error': {'code': 404, 'message': 'Member not found.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if not partner:
+            return Response(
+                {'success': False, 'error': {'code': 404, 'message': 'Partner not found.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Porutham requires a bride (female) and a groom (male). Map the two
+        # users to those roles by gender.
+        if user.gender == 'M' or partner.gender == 'F':
+            bride_user, groom_user = partner, user
+        else:
+            bride_user, groom_user = user, partner
+
+        try:
+            bride_hp = bride_user.horoscope_profile
+            groom_hp = groom_user.horoscope_profile
+        except HoroscopeProfile.DoesNotExist:
+            return Response(
+                {
+                    'success': False,
+                    'error': {
+                        'code': 400,
+                        'message': 'Horoscope not found for one or both profiles.',
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not bride_hp.pr_rasi or len(bride_hp.pr_rasi) < 11:
+            return Response(
+                {
+                    'success': False,
+                    'error': {'code': 400, 'message': 'Bride horoscope not calculated yet.'},
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not groom_hp.pr_rasi or len(groom_hp.pr_rasi) < 11:
+            return Response(
+                {
+                    'success': False,
+                    'error': {'code': 400, 'message': 'Groom horoscope not calculated yet.'},
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        bride_photos = UserPhotos.objects.filter(user=bride_user).first()
+        groom_photos = UserPhotos.objects.filter(user=groom_user).first()
+        bride_photo = bride_photos.profile_photo if bride_photos else None
+        groom_photo = groom_photos.profile_photo if groom_photos else None
+
+        content, fmt = generate_match_report_pdf(
+            bride_hp,
+            groom_hp,
+            bride_user,
+            groom_user,
+            bride_photo=bride_photo,
+            groom_photo=groom_photo,
+        )
+
+        name = f'match_report_{own_matri_id}_{partner_matri_id}'.replace(' ', '_')
+        ct = 'application/pdf' if fmt == 'pdf' else 'text/html'
+        resp = HttpResponse(content, content_type=ct)
+        resp['Content-Disposition'] = f'attachment; filename="{name}.pdf"'
+        return resp
 
 
 class AstrologyPdfOrderView(APIView):
@@ -567,9 +503,45 @@ class AstrologyPdfOrderView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         product = ser.validated_data['product']
+        price = catalog_price_inr(product)
+
+        existing_credit = get_purchased_pdf_credit(request.user, product)
+        if existing_credit:
+            return Response(
+                {
+                    'success': True,
+                    'data': _already_purchased_order_payload(
+                        request, existing_credit, price=price
+                    ),
+                },
+                status=status.HTTP_200_OK,
+            )
+
         try:
-            out = create_order(user_matri_id=getattr(request.user, 'matri_id', '') or '', product=product)
+            out = create_order(
+                user_matri_id=getattr(request.user, 'matri_id', '') or '', product=product
+            )
         except RazorpayNotConfiguredError as exc:
+            if product == AstrologyPdfCredit.PRODUCT_THALAKURI:
+                rel = reverse('astrology:astrology_pdf_thalakuri')
+                query = urlencode({
+                    'sig': sign_thalakuri_demo_access(request.user.id),
+                    'uid': request.user.id,
+                })
+                return Response(
+                    {
+                        'success': True,
+                        'data': {
+                            'demo': True,
+                            'product': product,
+                            'price_inr': float(price),
+                            'amount': amount_paise(product),
+                            'currency': 'INR',
+                            'download_url': request.build_absolute_uri(f'{rel}?{query}'),
+                        },
+                    },
+                    status=status.HTTP_200_OK,
+                )
             return Response(
                 {
                     'success': False,
@@ -585,7 +557,6 @@ class AstrologyPdfOrderView(APIView):
                 },
                 status=status.HTTP_502_BAD_GATEWAY,
             )
-        price = catalog_price_inr(product)
         return Response(
             {
                 'success': True,
@@ -822,203 +793,202 @@ class AstrologyPdfVerifyView(APIView):
         )
 
 
-def _serve_pdf_by_signed_credit(request, credit_id: int, expected_product: str, builder):
+class HoroscopeDecoderDebugView(APIView):
     """
-    Public download: valid sig + credit_id. Consumes that credit and returns PDF bytes.
+    GET /api/horoscope/debug/<id>/
+
+    Returns the raw EXE strings and Django's decoded house-by-house output for
+    rasi / amsa / bhava. Read-only diagnostic endpoint for decoder verification.
+    Open when settings.DEBUG is True; otherwise requires authentication.
     """
-    with db_transaction.atomic():
+
+    def get_permissions(self):
+        if settings.DEBUG:
+            return [AllowAny()]
+        return [IsAuthenticated()]
+
+    def get(self, request, pk):
+        from .models import HoroscopeProfile
+        from .services.horoscope_decoder import decode_amsa, decode_bhava, decode_rasi
+
         try:
-            credit = AstrologyPdfCredit.objects.select_for_update().get(pk=credit_id)
-        except AstrologyPdfCredit.DoesNotExist:
-            return None, Response(
-                {
-                    'success': False,
-                    'error': {'code': 404, 'message': 'PDF credit not found.'},
-                },
+            hp = HoroscopeProfile.objects.get(pk=pk)
+        except HoroscopeProfile.DoesNotExist:
+            return Response(
+                {'success': False, 'error': {'code': 404, 'message': 'Not found.'}},
                 status=status.HTTP_404_NOT_FOUND,
             )
-        if credit.product != expected_product:
-            return None, Response(
-                {
-                    'success': False,
-                    'error': {'code': 400, 'message': 'URL does not match this PDF type.'},
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        if credit.consumed_at is not None:
-            return None, Response(
-                {
-                    'success': False,
-                    'error': {'code': 410, 'message': 'This download link has already been used.'},
-                },
-                status=status.HTTP_410_GONE,
-            )
-        user = credit.user
-        profile = UserProfile.objects.select_related('user').get(user=user)
-        try:
-            horoscope = _resolve_horoscope_for_profile(profile)
-        except ValueError as exc:
-            return None, Response(
-                {'success': False, 'error': {'code': 400, 'message': str(exc)}},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        pdf_bytes = builder(horoscope, user, profile)
-        credit.consumed_at = timezone.now()
-        credit.save(update_fields=['consumed_at', 'updated_at'])
-    mid = (user.matri_id or 'profile').replace(' ', '')
-    label = 'Jathakam' if expected_product == AstrologyPdfCredit.PRODUCT_JATHAKAM else 'Thalakuri'
-    filename = f'{label}_{mid}.pdf'
-    response = HttpResponse(pdf_bytes, content_type='application/pdf')
-    response['Content-Disposition'] = f'inline; filename="{filename}"'
-    return response, None
 
-
-def _consume_credit_and_build_pdf(request, product: str, builder):
-    UserProfile.objects.get_or_create(user=request.user, defaults={})
-    profile = UserProfile.objects.select_related('user').get(user=request.user)
-    user = request.user
-    with db_transaction.atomic():
-        credit = (
-            AstrologyPdfCredit.objects.select_for_update()
-            .filter(user=user, product=product, consumed_at__isnull=True)
-            .order_by('created_at')
-            .first()
+        return Response(
+            {
+                'id': hp.pk,
+                'raw_rasi': hp.pr_rasi or '',
+                'decoded_rasi': decode_rasi(hp.pr_rasi),
+                'raw_amsa': hp.pr_amsa or '',
+                'decoded_amsa': decode_amsa(hp.pr_amsa),
+                'raw_bhava': hp.pr_bhav or '',
+                'decoded_bhava': decode_bhava(hp.pr_bhav),
+                'pr_star': hp.pr_star,
+                'pr_pada': hp.pr_pada,
+                'pr_dasabalance': hp.pr_dasabalance,
+            }
         )
-        if not credit:
-            return None, Response(
-                {
-                    'success': False,
-                    'error': {
-                        'code': 403,
-                        'message': 'No unused purchase for this product. Pay and verify first.',
-                    },
-                },
+
+
+class JathagamPDFView(APIView):
+    """GET /api/v1/astrology/jathagam/<horoscope_id>/ — owner or staff only."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, horoscope_id):
+        from .models import HoroscopeProfile
+
+        try:
+            hp = HoroscopeProfile.objects.select_related('user').get(id=horoscope_id)
+        except HoroscopeProfile.DoesNotExist:
+            return Response(
+                {'success': False, 'error': {'code': 404, 'message': 'Not found.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        user = request.user
+        if not (hp.user_id == user.id or user.is_staff or user.is_superuser):
+            return Response(
+                {'success': False, 'error': {'code': 403, 'message': 'Not allowed.'}},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        try:
-            horoscope = _resolve_horoscope_for_profile(profile)
-        except ValueError as exc:
-            return None, Response(
-                {'success': False, 'error': {'code': 400, 'message': str(exc)}},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        pdf_bytes = builder(horoscope, user, profile)
-        credit.consumed_at = timezone.now()
-        credit.save(update_fields=['consumed_at', 'updated_at'])
-    mid = (user.matri_id or 'profile').replace(' ', '')
-    label = 'Jathakam' if product == AstrologyPdfCredit.PRODUCT_JATHAKAM else 'Thalakuri'
-    filename = f'{label}_{mid}.pdf'
-    response = HttpResponse(pdf_bytes, content_type='application/pdf')
-    response['Content-Disposition'] = f'inline; filename="{filename}"'
-    return response, None
 
-
-class AstrologyPdfJathakamDownloadView(APIView):
-    """
-    GET with JWT: consume first unused jathakam credit (same user).
-    GET with sig + credit_id (from verify response): public browser download, no Authorization header.
-    """
-
-    permission_classes = [AllowAny]
-
-    def get(self, request):
-        sig = (request.query_params.get('sig') or '').strip()
-        raw_cid = request.query_params.get('credit_id')
-        if sig and raw_cid is not None:
-            try:
-                cid = int(raw_cid)
-            except (TypeError, ValueError):
-                return Response(
-                    {
-                        'success': False,
-                        'error': {'code': 400, 'message': 'Invalid credit_id.'},
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            if not verify_pdf_credit_access(sig, cid):
-                return Response(
-                    {
-                        'success': False,
-                        'error': {
-                            'code': 401,
-                            'message': 'Invalid or expired signature for PDF download.',
-                        },
-                    },
-                    status=status.HTTP_401_UNAUTHORIZED,
-                )
-            resp, err = _serve_pdf_by_signed_credit(
-                request, cid, AstrologyPdfCredit.PRODUCT_JATHAKAM, build_jathakam_pdf
-            )
-            if err:
-                return err
-            return resp
-        if not request.user.is_authenticated:
+        if not hp.pr_rasi or len(hp.pr_rasi) < 11:
             return Response(
                 {
                     'success': False,
-                    'error': {
-                        'code': 401,
-                        'message': 'Use Authorization: Bearer or open the signed download_url from verify.',
-                    },
+                    'error': {'code': 400, 'message': 'Horoscope not calculated yet.'},
                 },
-                status=status.HTTP_401_UNAUTHORIZED,
+                status=status.HTTP_400_BAD_REQUEST,
             )
-        resp, err = _consume_credit_and_build_pdf(
-            request, AstrologyPdfCredit.PRODUCT_JATHAKAM, build_jathakam_pdf
+
+        content, fmt = generate_pdf(hp)
+        name = f"jathagam_{hp.pr_name}_{hp.pr_dob}".replace(' ', '_')
+        if fmt == 'pdf':
+            resp = HttpResponse(content, content_type='application/pdf')
+            resp['Content-Disposition'] = f'attachment; filename="{name}.pdf"'
+            return resp
+        return HttpResponse(content, content_type='text/html')
+
+
+class AstrologyPdfJathakamDownloadView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        return Response(
+            {
+                'success': False,
+                'error': {
+                    'code': 503,
+                    'message': 'Jathakam PDF temporarily unavailable during system upgrade.',
+                },
+            },
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
-        if err:
-            return err
-        return resp
 
 
 class AstrologyPdfThalakuriDownloadView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
+        from .models import HoroscopeProfile
+
         sig = (request.query_params.get('sig') or '').strip()
-        raw_cid = request.query_params.get('credit_id')
-        if sig and raw_cid is not None:
+        credit_id_raw = (request.query_params.get('credit_id') or '').strip()
+        uid = (request.query_params.get('uid') or '').strip()
+
+        user_id = None
+        if credit_id_raw and sig:
             try:
-                cid = int(raw_cid)
+                credit_id = int(credit_id_raw)
             except (TypeError, ValueError):
-                return Response(
-                    {
-                        'success': False,
-                        'error': {'code': 400, 'message': 'Invalid credit_id.'},
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
+                return _pdf_download_error_http(
+                    'Invalid or missing download token.',
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    title='Access denied',
                 )
-            if not verify_pdf_credit_access(sig, cid):
-                return Response(
-                    {
-                        'success': False,
-                        'error': {
-                            'code': 401,
-                            'message': 'Invalid or expired signature for PDF download.',
-                        },
-                    },
-                    status=status.HTTP_401_UNAUTHORIZED,
+            if not verify_pdf_credit_access(sig, credit_id):
+                return _pdf_download_error_http(
+                    'Invalid or expired download token.',
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    title='Access denied',
                 )
-            resp, err = _serve_pdf_by_signed_credit(
-                request, cid, AstrologyPdfCredit.PRODUCT_THALAKURI, build_thalakuri_pdf
+            try:
+                credit = AstrologyPdfCredit.objects.get(
+                    pk=credit_id,
+                    product=AstrologyPdfCredit.PRODUCT_THALAKURI,
+                )
+            except AstrologyPdfCredit.DoesNotExist:
+                return _pdf_download_error_http(
+                    'Download credit not found.',
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    title='Not found',
+                )
+            user_id = credit.user_id
+        elif uid and sig:
+            if not verify_thalakuri_demo_access(sig, uid):
+                return _pdf_download_error_http(
+                    'Invalid or expired download token.',
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    title='Access denied',
+                )
+            user_id = uid
+        else:
+            return _pdf_download_error_http(
+                'Invalid or missing download token.',
+                status_code=status.HTTP_403_FORBIDDEN,
+                title='Access denied',
             )
-            if err:
-                return err
-            return resp
-        if not request.user.is_authenticated:
+
+        try:
+            hp = HoroscopeProfile.objects.select_related('user', 'user__user_profile').get(user_id=user_id)
+        except HoroscopeProfile.DoesNotExist:
+            return _pdf_download_error_http(
+                'Horoscope profile not found.',
+                status_code=status.HTTP_404_NOT_FOUND,
+                title='Not found',
+            )
+
+        if not hp.pr_rasi or len(hp.pr_rasi) < 11:
+            return _pdf_download_error_http(
+                'Horoscope not calculated yet. Please complete your birth details and generate your horoscope first.',
+                status_code=status.HTTP_400_BAD_REQUEST,
+                title='Horoscope not ready',
+            )
+
+        return _thalakuri_pdf_http_response(hp)
+
+
+class ThalakkuriPDFView(APIView):
+    """GET /api/v1/admin/horoscope/thalakkuri/<horoscope_id>/"""
+
+    permission_classes = []
+    authentication_classes = []
+
+    def get(self, request, horoscope_id):
+        from .models import HoroscopeProfile
+        from .thalakkuri_calc import generate_thalakkuri_pdf
+
+        try:
+            hp = HoroscopeProfile.objects.select_related('user', 'user__user_profile').get(id=horoscope_id)
+        except HoroscopeProfile.DoesNotExist:
+            return Response({'error': 'Not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        # NEVER check is_calculated — readiness is pr_rasi length == 11.
+        if not hp.pr_rasi or len(hp.pr_rasi) < 11:
             return Response(
-                {
-                    'success': False,
-                    'error': {
-                        'code': 401,
-                        'message': 'Use Authorization: Bearer or open the signed download_url from verify.',
-                    },
-                },
-                status=status.HTTP_401_UNAUTHORIZED,
+                {'error': 'Horoscope not calculated yet (EXE needed)'},
+                status=status.HTTP_400_BAD_REQUEST,
             )
-        resp, err = _consume_credit_and_build_pdf(
-            request, AstrologyPdfCredit.PRODUCT_THALAKURI, build_thalakuri_pdf
-        )
-        if err:
-            return err
+
+        content, fmt = generate_thalakkuri_pdf(hp, gender=getattr(hp.user, 'gender', None))
+        name = f"thalakkuri_{hp.pr_name}_{hp.pr_dob}".replace(' ', '_')
+        ct = 'application/pdf' if fmt == 'pdf' else 'text/html'
+        resp = HttpResponse(content, content_type=ct)
+        resp['Content-Disposition'] = f'attachment; filename="{name}.pdf"'
         return resp

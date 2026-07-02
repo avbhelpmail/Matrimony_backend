@@ -1,11 +1,27 @@
+import calendar
+import os
 from datetime import date, datetime, time
 from decimal import Decimal
 from io import BytesIO
 
+from django.conf import settings
 from django.db import transaction as db_transaction
 from django.db.models import Count, Q, Sum
 from django.http import HttpResponse
+from django.template.loader import render_to_string
 from django.utils import timezone
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.platypus import (
+    Image as RLImage,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -62,6 +78,513 @@ def _build_simple_pdf(lines: list[str]) -> bytes:
         pdf.write(f"{o:010d} 00000 n \n".encode())
     pdf.write(f"trailer\n<< /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode())
     return pdf.getvalue()
+
+
+_ONES = (
+    "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
+    "Ten", "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen",
+    "Seventeen", "Eighteen", "Nineteen",
+)
+_TENS = ("", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety")
+
+
+def _two_digits_to_words(n: int) -> str:
+    if n < 20:
+        return _ONES[n]
+    t, o = divmod(n, 10)
+    return _TENS[t] + (f" {_ONES[o]}" if o else "")
+
+
+def _three_digits_to_words(n: int) -> str:
+    h, rest = divmod(n, 100)
+    parts = []
+    if h:
+        parts.append(f"{_ONES[h]} Hundred")
+    if rest:
+        parts.append(_two_digits_to_words(rest))
+    return " ".join(parts)
+
+
+def _int_to_indian_words(n: int) -> str:
+    """Convert a non-negative integer to words using the Indian numbering system."""
+    if n == 0:
+        return "Zero"
+    parts: list[str] = []
+    crore, n = divmod(n, 10_000_000)
+    lakh, n = divmod(n, 100_000)
+    thousand, n = divmod(n, 1_000)
+    hundred = n
+    if crore:
+        parts.append(f"{_int_to_indian_words(crore)} Crore")
+    if lakh:
+        parts.append(f"{_two_digits_to_words(lakh)} Lakh")
+    if thousand:
+        parts.append(f"{_two_digits_to_words(thousand)} Thousand")
+    if hundred:
+        parts.append(_three_digits_to_words(hundred))
+    return " ".join(p for p in parts if p)
+
+
+def amount_to_words_inr(amount) -> str:
+    """Format a Decimal/number as 'X Rupees and Y Paise Only' (Indian numbering)."""
+    try:
+        dec = Decimal(amount or 0)
+    except Exception:
+        dec = Decimal("0")
+    if dec < 0:
+        return "Minus " + amount_to_words_inr(-dec)
+    rupees = int(dec)
+    paise = int((dec - rupees) * 100)
+    rupees_words = _int_to_indian_words(rupees)
+    if paise:
+        return f"{rupees_words} Rupees and {_two_digits_to_words(paise)} Paise Only"
+    return f"{rupees_words} Rupees Only"
+
+
+def _format_inr(amount) -> str:
+    """Format a numeric amount using Indian digit grouping, e.g. 'Rs.12,345.67'."""
+    try:
+        dec = Decimal(amount or 0)
+    except Exception:
+        dec = Decimal("0")
+    sign = "-" if dec < 0 else ""
+    dec = abs(dec)
+    whole = int(dec)
+    paise = int((dec - whole) * 100)
+    s = str(whole)
+    if len(s) <= 3:
+        grouped = s
+    else:
+        last3, rest = s[-3:], s[:-3]
+        chunks: list[str] = []
+        while len(rest) > 2:
+            chunks.append(rest[-2:])
+            rest = rest[:-2]
+        if rest:
+            chunks.append(rest)
+        grouped = ",".join(reversed(chunks)) + "," + last3
+    return f"{sign}Rs.{grouped}.{paise:02d}"
+
+
+def _salary_status_label(salary_obj: SalaryRecord) -> str:
+    staff = getattr(salary_obj, "staff", None)
+    if staff and getattr(staff, "is_active", False):
+        return "Active"
+    if staff:
+        return "Inactive"
+    return (salary_obj.status or "").title()
+
+
+def _pay_date_for(salary_obj: SalaryRecord) -> date:
+    """Return the date that should appear as 'Pay Date' on the slip."""
+    paid_at = getattr(salary_obj, "paid_at", None)
+    if paid_at:
+        return timezone.localtime(paid_at).date()
+    if salary_obj.month:
+        last_day = calendar.monthrange(salary_obj.month.year, salary_obj.month.month)[1]
+        return date(salary_obj.month.year, salary_obj.month.month, last_day)
+    return timezone.localdate()
+
+
+def _build_salary_slip_context(salary_obj: SalaryRecord) -> dict:
+    now_local = timezone.localtime(timezone.now())
+    branch = getattr(salary_obj, "branch", None)
+    staff = getattr(salary_obj, "staff", None)
+
+    basic = Decimal(getattr(salary_obj, "basic", 0) or 0)
+    commission = Decimal(getattr(salary_obj, "commission", 0) or 0)
+    allowances = Decimal(getattr(salary_obj, "allowances", 0) or 0)
+    deductions = Decimal(getattr(salary_obj, "deductions", 0) or 0)
+    gross = Decimal(getattr(salary_obj, "gross", 0) or 0) or (basic + commission + allowances)
+    net = Decimal(getattr(salary_obj, "net", 0) or 0) or (gross - deductions)
+
+    month = salary_obj.month
+    if month:
+        month_name = month.strftime("%B")
+        year = month.strftime("%Y")
+        days_in_month = calendar.monthrange(month.year, month.month)[1]
+        pay_period = month.strftime("%b %Y")
+    else:
+        month_name = "-"
+        year = "-"
+        days_in_month = 0
+        pay_period = "-"
+
+    pay_date = _pay_date_for(salary_obj)
+
+    earnings = [
+        {"label": "Basic Salary", "amount": _format_inr(basic)},
+        {"label": "Commission", "amount": _format_inr(commission)},
+        {"label": "Allowances", "amount": _format_inr(allowances)},
+    ]
+    deduction_rows = [
+        {"label": "Deductions", "amount": _format_inr(deductions)},
+    ]
+
+    company_address = (
+        getattr(settings, "SALARY_SLIP_COMPANY_ADDRESS", "")
+        or getattr(branch, "address", "")
+        or ""
+    ).strip()
+
+    return {
+        "company_name": getattr(settings, "SALARY_SLIP_COMPANY_NAME", "") or "Company Name",
+        "company_address": company_address,
+        "logo_url": getattr(settings, "SALARY_SLIP_LOGO_URL", "") or "",
+        "month_name": month_name,
+        "year": year,
+        "employee_name": getattr(staff, "name", "") or "-",
+        "employee_id": getattr(staff, "emp_code", "") or "-",
+        "designation": getattr(staff, "designation", "") or "-",
+        "branch_name": getattr(branch, "name", "") or "-",
+        "status_label": _salary_status_label(salary_obj),
+        "pay_period": pay_period,
+        "pay_date": pay_date.strftime("%d %b %Y"),
+        "paid_days": days_in_month,
+        "lop_days": 0,
+        "earnings": earnings,
+        "deductions": deduction_rows,
+        "gross_amount": _format_inr(gross),
+        "total_deductions": _format_inr(deductions),
+        "net_amount": _format_inr(net),
+        "net_amount_words": amount_to_words_inr(net),
+        "generated_on": now_local.strftime("%d %b %Y %I:%M %p"),
+    }
+
+
+# Matrimony brand palette (burgundy/magenta primary with soft pink tints).
+_SLIP_PRIMARY = colors.HexColor("#8B2357")
+_SLIP_PRIMARY_DARK = colors.HexColor("#5D1438")
+_SLIP_TINT_BG = colors.HexColor("#F8E7EE")
+_SLIP_TINT_BORDER = colors.HexColor("#ECC9D8")
+_SLIP_GRAY_BAND = colors.HexColor("#F6EBF0")
+_SLIP_GRAY_LINE = colors.HexColor("#EBD9E1")
+_SLIP_HEAD_BG = colors.HexColor("#FBF2F6")
+_SLIP_TEXT_DARK = colors.HexColor("#111827")
+_SLIP_TEXT_MUTED = colors.HexColor("#6B4A57")
+
+
+def _build_salary_slip_reportlab(context: dict) -> bytes:
+    """Professional payslip rendered with ReportLab (no system deps)."""
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=14 * mm,
+        rightMargin=14 * mm,
+        topMargin=14 * mm,
+        bottomMargin=14 * mm,
+        title=f"Payslip {context['employee_id']} {context['month_name']} {context['year']}",
+    )
+    full_w = doc.width
+
+    ss = getSampleStyleSheet()
+
+    def style(name, **kw):
+        return ParagraphStyle(name, parent=ss["Normal"], **kw)
+
+    company_name_style = style("cname", fontName="Helvetica-Bold", fontSize=17, leading=20, textColor=colors.HexColor("#0F172A"))
+    company_addr_style = style("caddr", fontSize=9, leading=12, textColor=_SLIP_TEXT_MUTED)
+    payslip_title_style = style("ptitle", fontName="Helvetica-Bold", fontSize=11, leading=14, textColor=_SLIP_TEXT_DARK, spaceBefore=5)
+    logo_ph_style = style("logoph", fontSize=8, leading=10, textColor=colors.HexColor("#94A3B8"), alignment=1)
+    label_style = style("lbl", fontSize=9.5, leading=14, textColor=_SLIP_TEXT_MUTED)
+    value_style = style("val", fontName="Helvetica-Bold", fontSize=9.5, leading=14, textColor=_SLIP_TEXT_DARK)
+    netpay_amt_style = style("netamt", fontName="Helvetica-Bold", fontSize=16, leading=20, textColor=_SLIP_PRIMARY, alignment=2)
+    netpay_lbl_style = style("netlbl", fontSize=8.5, leading=11, textColor=_SLIP_TEXT_MUTED, alignment=2)
+    section_style = style("sec", fontName="Helvetica-Bold", fontSize=10.5, leading=13, textColor=_SLIP_TEXT_DARK)
+    th_style = style("th", fontName="Helvetica-Bold", fontSize=9.5, leading=12, textColor=colors.HexColor("#374151"))
+    th_amt_style = ParagraphStyle("thamt", parent=th_style, alignment=2)
+    cell_style = style("cell", fontSize=9.5, leading=12, textColor=colors.HexColor("#1F2937"))
+    cell_amt_style = ParagraphStyle("cellamt", parent=cell_style, alignment=2)
+    total_style = style("tot", fontName="Helvetica-Bold", fontSize=9.5, leading=12, textColor=_SLIP_TEXT_DARK)
+    total_amt_style = ParagraphStyle("totamt", parent=total_style, alignment=2)
+    np_title_style = style("nptitle", fontName="Helvetica-Bold", fontSize=10.5, leading=13, textColor=_SLIP_PRIMARY_DARK, alignment=1)
+    np_formula_style = style("npf", fontSize=9, leading=12, textColor=_SLIP_TEXT_MUTED, alignment=1)
+    np_amount_style = style("npa", fontName="Helvetica-Bold", fontSize=20, leading=24, textColor=_SLIP_PRIMARY, alignment=1)
+    np_words_style = style("npw", fontSize=9, leading=12, textColor=_SLIP_TEXT_MUTED, alignment=1)
+    footer_style = style("ft", fontSize=8.5, leading=11, textColor=colors.HexColor("#9CA3AF"), alignment=1)
+
+    # ----- Header (logo + company) -----
+    logo_path = context.get("logo_url") or ""
+    logo_cell = None
+    try:
+        if logo_path and not logo_path.startswith(("http://", "https://")) and os.path.exists(logo_path):
+            logo_cell = RLImage(logo_path, width=20 * mm, height=20 * mm)
+    except Exception:
+        logo_cell = None
+    if logo_cell is None:
+        logo_cell = Paragraph("Logo", logo_ph_style)
+
+    company_cell = [Paragraph(context["company_name"], company_name_style)]
+    if context.get("company_address"):
+        company_cell.append(
+            Paragraph(str(context["company_address"]).replace("\n", "<br/>"), company_addr_style)
+        )
+    company_cell.append(
+        Paragraph(
+            f"Payslip for the Month of {context['month_name']} {context['year']}",
+            payslip_title_style,
+        )
+    )
+
+    logo_w = 24 * mm
+    header_tbl = Table([[logo_cell, company_cell]], colWidths=[logo_w, full_w - logo_w])
+    header_tbl.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ALIGN", (0, 0), (0, 0), "CENTER"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 14),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 14),
+                ("TOPPADDING", (0, 0), (-1, -1), 14),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 12),
+                ("BOX", (0, 0), (0, 0), 0.8, _SLIP_TINT_BORDER, None, [2, 2]),
+            ]
+        )
+    )
+
+    # ----- Employee bar -----
+    emp_left_w = full_w * 0.56
+    emp_right_w = full_w - emp_left_w
+    left_label_w = 30 * mm
+
+    left_inner = Table(
+        [
+            [Paragraph("Employee Name", label_style), Paragraph(f": {context['employee_name']}", value_style)],
+            [Paragraph("Employee ID", label_style), Paragraph(f": {context['employee_id']}", value_style)],
+            [Paragraph("Pay Period", label_style), Paragraph(f": {context['pay_period']}", value_style)],
+            [Paragraph("Pay Date", label_style), Paragraph(f": {context['pay_date']}", value_style)],
+        ],
+        colWidths=[left_label_w, emp_left_w - left_label_w - 28],
+    )
+    left_inner.setStyle(
+        TableStyle(
+            [
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 2),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]
+        )
+    )
+
+    right_days_w = emp_right_w - 28
+    right_days = Table(
+        [
+            [Paragraph("Paid Days", label_style), Paragraph(f": {context['paid_days']}", value_style)],
+            [Paragraph("LOP Days", label_style), Paragraph(f": {context['lop_days']}", value_style)],
+        ],
+        colWidths=[right_days_w * 0.55, right_days_w * 0.45],
+    )
+    right_days.setStyle(
+        TableStyle(
+            [
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 2),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+                ("ALIGN", (0, 0), (-1, -1), "RIGHT"),
+            ]
+        )
+    )
+    right_cell = [
+        Paragraph(context["net_amount"], netpay_amt_style),
+        Paragraph("Total Net Pay", netpay_lbl_style),
+        Spacer(1, 10),
+        right_days,
+    ]
+
+    emp_bar = Table([[left_inner, right_cell]], colWidths=[emp_left_w, emp_right_w])
+    emp_bar.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), _SLIP_TINT_BG),
+                ("LINEABOVE", (0, 0), (-1, 0), 1, _SLIP_TINT_BORDER),
+                ("LINEBELOW", (0, 0), (-1, -1), 1, _SLIP_TINT_BORDER),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 14),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 14),
+                ("TOPPADDING", (0, 0), (-1, -1), 12),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 12),
+            ]
+        )
+    )
+
+    # ----- Section title -----
+    section_bar = Table([[Paragraph("Income Details", section_style)]], colWidths=[full_w])
+    section_bar.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), _SLIP_GRAY_BAND),
+                ("LINEABOVE", (0, 0), (-1, 0), 1, _SLIP_GRAY_LINE),
+                ("LINEBELOW", (0, 0), (-1, -1), 1, _SLIP_GRAY_LINE),
+                ("LEFTPADDING", (0, 0), (-1, -1), 14),
+                ("TOPPADDING", (0, 0), (-1, -1), 7),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+            ]
+        )
+    )
+
+    # ----- Earnings / Deductions columns -----
+    def detail_table(header, rows, total_label, total_amount, col_w):
+        data = [[Paragraph(header, th_style), Paragraph("Amount", th_amt_style)]]
+        for r in rows:
+            data.append([Paragraph(r["label"], cell_style), Paragraph(r["amount"], cell_amt_style)])
+        data.append([Paragraph(total_label, total_style), Paragraph(total_amount, total_amt_style)])
+        amt_w = 26 * mm
+        t = Table(data, colWidths=[col_w - amt_w, amt_w])
+        last = len(data) - 1
+        t.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), _SLIP_HEAD_BG),
+                    ("LINEBELOW", (0, 0), (-1, 0), 1, _SLIP_GRAY_LINE),
+                    ("BACKGROUND", (0, last), (-1, last), _SLIP_HEAD_BG),
+                    ("LINEABOVE", (0, last), (-1, last), 1, _SLIP_TINT_BORDER),
+                    ("LINEBELOW", (0, 1), (-1, last - 1), 0.5, colors.HexColor("#EEF2F7")),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 14),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 14),
+                    ("TOPPADDING", (0, 0), (-1, -1), 7),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+                ]
+            )
+        )
+        return t
+
+    half_w = full_w / 2.0
+    earnings_tbl = detail_table(
+        "Earnings", context["earnings"], "Gross Earnings", context["gross_amount"], half_w
+    )
+    deductions_tbl = detail_table(
+        "Deductions", context["deductions"], "Total Deductions", context["total_deductions"], half_w
+    )
+    income_tbl = Table([[earnings_tbl, deductions_tbl]], colWidths=[half_w, half_w])
+    income_tbl.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+                ("LINEAFTER", (0, 0), (0, 0), 1, _SLIP_GRAY_LINE),
+                ("LINEBELOW", (0, 0), (-1, -1), 1, _SLIP_GRAY_LINE),
+            ]
+        )
+    )
+
+    # ----- Net payable -----
+    net_block = Table(
+        [
+            [Paragraph("Total Net Payable", np_title_style)],
+            [Paragraph("Gross Earnings - Total Deductions", np_formula_style)],
+            [Paragraph(context["net_amount"], np_amount_style)],
+            [Paragraph(f"Amount in Words: {context['net_amount_words']}", np_words_style)],
+        ],
+        colWidths=[full_w],
+    )
+    net_block.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), _SLIP_TINT_BG),
+                ("LINEBELOW", (0, 0), (-1, -1), 1, _SLIP_TINT_BORDER),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 14),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 14),
+                ("TOPPADDING", (0, 0), (0, 0), 14),
+                ("BOTTOMPADDING", (0, 0), (0, 0), 2),
+                ("TOPPADDING", (0, 1), (0, 1), 0),
+                ("BOTTOMPADDING", (0, 1), (0, 1), 4),
+                ("TOPPADDING", (0, 2), (0, 2), 0),
+                ("BOTTOMPADDING", (0, 2), (0, 2), 4),
+                ("TOPPADDING", (0, 3), (0, 3), 0),
+                ("BOTTOMPADDING", (0, 3), (0, 3), 14),
+            ]
+        )
+    )
+
+    footer = Table([[Paragraph("-- This is a system-generated document. --", footer_style)]], colWidths=[full_w])
+    footer.setStyle(
+        TableStyle(
+            [
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("TOPPADDING", (0, 0), (-1, -1), 10),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+
+    inner = [header_tbl, emp_bar, section_bar, income_tbl, net_block, footer]
+    card = Table([[inner]], colWidths=[full_w])
+    card.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 1, _SLIP_GRAY_LINE),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ]
+        )
+    )
+
+    doc.build([card])
+    return buffer.getvalue()
+
+
+def build_salary_slip_pdf(salary_obj: SalaryRecord, request=None) -> bytes:
+    context = _build_salary_slip_context(salary_obj)
+
+    # Preferred: HTML via WeasyPrint when the runtime has the system deps (e.g. Linux/Docker).
+    try:
+        from weasyprint import HTML
+
+        html_string = render_to_string("salary_slip.html", context)
+        base_url = request.build_absolute_uri("/") if request else None
+        return HTML(string=html_string, base_url=base_url).write_pdf()
+    except Exception:
+        pass
+
+    # Professional cross-platform fallback (no system deps required).
+    try:
+        return _build_salary_slip_reportlab(context)
+    except Exception:
+        # Graceful fallback to preserve download availability if WeasyPrint/runtime deps are missing.
+        lines: list[str] = [context["company_name"]]
+        if context["company_address"]:
+            lines.append(context["company_address"])
+        lines.extend(
+            [
+                f"Payslip for the Month of {context['month_name']} {context['year']}",
+                "",
+                f"Employee Name : {context['employee_name']}",
+                f"Employee ID   : {context['employee_id']}",
+                f"Designation   : {context['designation']}",
+                f"Branch        : {context['branch_name']}",
+                f"Pay Period    : {context['pay_period']}",
+                f"Pay Date      : {context['pay_date']}",
+                f"Paid Days     : {context['paid_days']}",
+                f"LOP Days      : {context['lop_days']}",
+                "",
+                "Earnings:",
+            ]
+        )
+        for row in context["earnings"]:
+            lines.append(f"  {row['label']:<22}{row['amount']:>16}")
+        lines.append(f"  {'Gross Earnings':<22}{context['gross_amount']:>16}")
+        lines.append("")
+        lines.append("Deductions:")
+        for row in context["deductions"]:
+            lines.append(f"  {row['label']:<22}{row['amount']:>16}")
+        lines.append(f"  {'Total Deductions':<22}{context['total_deductions']:>16}")
+        lines.append("")
+        lines.append(f"Total Net Payable : {context['net_amount']}")
+        lines.append(f"Amount in Words   : {context['net_amount_words']}")
+        lines.append("")
+        lines.append("-- This is a system-generated document --")
+        return _build_simple_pdf(lines)
 
 
 def _staff_profile_for_admin_user(user):
@@ -315,6 +838,17 @@ class GeneratePayrollAPIView(APIView):
                 {"success": False, "error": {"code": 400, "message": "Cannot generate salary for future months"}},
                 status=400,
             )
+        if SalaryRecord.objects.filter(month=md).exists():
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": 400,
+                        "message": "Payroll has already been generated for this month.",
+                    },
+                },
+                status=400,
+            )
         _, month_end = month_date_bounds(md)
         staff_qs = (
             StaffProfile.objects.filter(is_active=True, is_deleted=False)
@@ -322,19 +856,15 @@ class GeneratePayrollAPIView(APIView):
             .select_related("branch")
         )
         created = 0
+        skipped = 0
         with db_transaction.atomic():
-            if SalaryRecord.objects.filter(month=md).exists():
-                return Response(
-                    {
-                        "success": False,
-                        "error": {
-                            "code": 400,
-                            "message": "Salary already generated for this month. Use individual edits.",
-                        },
-                    },
-                    status=400,
-                )
+            existing_staff_ids = set(
+                SalaryRecord.objects.filter(month=md).values_list("staff_id", flat=True)
+            )
             for sp in staff_qs:
+                if sp.id in existing_staff_ids:
+                    skipped += 1
+                    continue
                 comm = commission_sum_paid_in_month(sp.id, md)
                 basic = Decimal(sp.basic_salary or 0)
                 allowances = Decimal("0")
@@ -358,7 +888,11 @@ class GeneratePayrollAPIView(APIView):
         return Response(
             {
                 "success": True,
-                "data": {"month": month_s, "records_created": created},
+                "data": {
+                    "month": month_s,
+                    "records_created": created,
+                    "skipped_existing": skipped,
+                },
             },
             status=status.HTTP_201_CREATED,
         )
@@ -457,21 +991,7 @@ class PayrollDownloadAPIView(APIView):
                 {"success": False, "error": {"code": 404, "message": "Salary record not found"}},
                 status=404,
             )
-        month_label = obj.month.strftime("%B %Y") if obj.month else ""
-        lines = [
-            "Salary Slip",
-            f"Staff: {obj.staff.name} ({obj.staff.emp_code})",
-            f"Branch: {obj.branch.name}",
-            f"Month: {month_label}",
-            f"Basic: {obj.basic}",
-            f"Commission: {obj.commission}",
-            f"Allowances: {obj.allowances}",
-            f"Deductions: {obj.deductions}",
-            f"Gross: {obj.gross}",
-            f"Net: {obj.net}",
-            f"Status: {obj.status}",
-        ]
-        pdf = _build_simple_pdf(lines)
+        pdf = build_salary_slip_pdf(obj, request=request)
         resp = HttpResponse(pdf, content_type="application/pdf")
         resp["Content-Disposition"] = f'attachment; filename="salary_{obj.id}_slip.pdf"'
         return resp
@@ -520,6 +1040,18 @@ def _branch_manager_code_or_error(request):
     return code, None
 
 
+def _branch_payroll_qs_for_management(request):
+    """Branch payroll for management views — excludes the manager's own staff profile."""
+    code = _manager_branch_code(request.user)
+    if not code:
+        return SalaryRecord.objects.none()
+    qs = SalaryRecord.objects.select_related("staff", "branch", "approved_by").filter(branch__code=code)
+    manager_staff = _staff_profile_for_admin_user(request.user)
+    if manager_staff:
+        qs = qs.exclude(staff_id=manager_staff.id)
+    return qs
+
+
 def _salary_record_for_branch_manager(request, pk, *, wrong_branch_as_404: bool):
     code, err = _branch_manager_code_or_error(request)
     if err:
@@ -546,6 +1078,23 @@ def _salary_record_for_branch_manager(request, pk, *, wrong_branch_as_404: bool)
                 "error": {
                     "code": 403,
                     "message": "You can only approve salary records for your own branch staff.",
+                },
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    manager_staff = _staff_profile_for_admin_user(request.user)
+    if manager_staff and obj.staff_id == manager_staff.id:
+        if wrong_branch_as_404:
+            return None, Response(
+                {"success": False, "error": {"code": 404, "message": "Salary record not found"}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return None, Response(
+            {
+                "success": False,
+                "error": {
+                    "code": 403,
+                    "message": "You cannot manage your own salary records here. Use My Salary.",
                 },
             },
             status=status.HTTP_403_FORBIDDEN,
@@ -587,7 +1136,7 @@ class BranchPayrollSummaryAPIView(APIView):
         code, err = _branch_manager_code_or_error(request)
         if err:
             return err
-        qs_all = SalaryRecord.objects.filter(branch__code=code)
+        qs_all = _branch_payroll_qs_for_management(request)
         month_s = (request.query_params.get("month") or "").strip()
         if month_s:
             md, merr = parse_month_string_mm_yyyy(month_s)
@@ -646,7 +1195,7 @@ class BranchPayrollListAPIView(APIView):
         code, err = _branch_manager_code_or_error(request)
         if err:
             return err
-        qs = _scoped_salary_queryset(request)
+        qs = _branch_payroll_qs_for_management(request)
         qs, resolved_month, ferr = _apply_branch_list_filters(request, qs)
         if ferr:
             return ferr
@@ -753,21 +1302,7 @@ class BranchPayrollDownloadAPIView(APIView):
         obj, err = _salary_record_for_branch_manager(request, pk, wrong_branch_as_404=True)
         if err:
             return err
-        month_label = obj.month.strftime("%B %Y") if obj.month else ""
-        lines = [
-            "Salary Slip",
-            f"Staff: {obj.staff.name} ({obj.staff.emp_code})",
-            f"Branch: {obj.branch.name}",
-            f"Month: {month_label}",
-            f"Basic: {obj.basic}",
-            f"Commission: {obj.commission}",
-            f"Allowances: {obj.allowances}",
-            f"Deductions: {obj.deductions}",
-            f"Gross: {obj.gross}",
-            f"Net: {obj.net}",
-            f"Status: {obj.status}",
-        ]
-        pdf = _build_simple_pdf(lines)
+        pdf = build_salary_slip_pdf(obj, request=request)
         resp = HttpResponse(pdf, content_type="application/pdf")
         resp["Content-Disposition"] = f'attachment; filename="salary_{obj.id}_slip.pdf"'
         return resp

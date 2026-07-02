@@ -5,31 +5,65 @@ from .views import (
     AstrologyPdfOrderView,
     AstrologyPdfThalakuriDownloadView,
     AstrologyPdfVerifyView,
-    BirthDetailCandidatesListView,
-    GenerateHoroscopeView,
-    HoroscopeChartView,
-    HoroscopeDetailView,
-    HoroscopeMeView,
-    MatchReportPdfView,
+    HoroscopeProfileDetailView,
+    HoroscopeProfileMeView,
+    JathagamPDFView,
+    MatchReportMeView,
     PoruthamCheckView,
+    UpdateBirthCoordinatesView,
 )
 
 app_name = 'astrology'
 
 urlpatterns = [
     path(
-        'birth-detail-candidates/',
-        BirthDetailCandidatesListView.as_view(),
-        name='birth_detail_candidates',
+        'horoscope/me/',
+        HoroscopeProfileMeView.as_view(),
+        name='horoscope_me',
     ),
-    path('pdf/order/', AstrologyPdfOrderView.as_view(), name='astrology_pdf_order'),
-    path('pdf/verify/', AstrologyPdfVerifyView.as_view(), name='astrology_pdf_verify'),
-    path('pdf/jathakam/', AstrologyPdfJathakamDownloadView.as_view(), name='astrology_pdf_jathakam'),
-    path('pdf/thalakuri/', AstrologyPdfThalakuriDownloadView.as_view(), name='astrology_pdf_thalakuri'),
-    path('generate/', GenerateHoroscopeView.as_view(), name='generate'),
-    path('horoscope/me/', HoroscopeMeView.as_view(), name='horoscope_me'),
-    path('horoscope/<int:profile_id>/', HoroscopeDetailView.as_view(), name='horoscope_detail'),
-    path('horoscope/<int:profile_id>/chart/', HoroscopeChartView.as_view(), name='horoscope_chart'),
-    path('match-report/', MatchReportPdfView.as_view(), name='match_report'),
-    path('porutham/', PoruthamCheckView.as_view(), name='porutham'),
+    path(
+        'horoscope/<uuid:user_id>/',
+        HoroscopeProfileDetailView.as_view(),
+        name='horoscope_detail',
+    ),
+    path(
+        'birth-coordinates/',
+        UpdateBirthCoordinatesView.as_view(),
+        name='birth_coordinates',
+    ),
+    path(
+        'porutham/',
+        PoruthamCheckView.as_view(),
+        name='porutham',
+    ),
+    path(
+        'match-report/',
+        MatchReportMeView.as_view(),
+        name='match_report_me',
+    ),
+    path(
+        'pdf/order/',
+        AstrologyPdfOrderView.as_view(),
+        name='astrology_pdf_order',
+    ),
+    path(
+        'pdf/verify/',
+        AstrologyPdfVerifyView.as_view(),
+        name='astrology_pdf_verify',
+    ),
+    path(
+        'pdf/jathakam/',
+        AstrologyPdfJathakamDownloadView.as_view(),
+        name='astrology_pdf_jathakam',
+    ),
+    path(
+        'pdf/thalakuri/',
+        AstrologyPdfThalakuriDownloadView.as_view(),
+        name='astrology_pdf_thalakuri',
+    ),
+    path(
+        'jathagam/<int:horoscope_id>/',
+        JathagamPDFView.as_view(),
+        name='jathagam_pdf',
+    ),
 ]

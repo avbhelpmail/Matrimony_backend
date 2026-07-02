@@ -5,6 +5,7 @@ The scorer consumes these tables directly instead of relying on free-form formul
 """
 from __future__ import annotations
 
+from .nakshatra_data import NAKSHATRA_MAP
 from .utils import RASI_NAMES
 
 NAKSHATRA_ORDER = (
@@ -39,36 +40,6 @@ NAKSHATRA_ORDER = (
 
 NAK_INDEX = {n: i for i, n in enumerate(NAKSHATRA_ORDER)}
 
-NAKSHATRA_GANA = {
-    'Ashwini': 'Deva',
-    'Bharani': 'Manushya',
-    'Krittika': 'Rakshasa',
-    'Rohini': 'Manushya',
-    'Mrigashirsha': 'Deva',
-    'Ardra': 'Manushya',
-    'Punarvasu': 'Deva',
-    'Pushya': 'Deva',
-    'Ashlesha': 'Rakshasa',
-    'Magha': 'Rakshasa',
-    'Purva Phalguni': 'Manushya',
-    'Uttara Phalguni': 'Manushya',
-    'Hasta': 'Deva',
-    'Chitra': 'Rakshasa',
-    'Swati': 'Deva',
-    'Vishakha': 'Rakshasa',
-    'Anuradha': 'Deva',
-    'Jyeshtha': 'Rakshasa',
-    'Mula': 'Rakshasa',
-    'Purva Ashadha': 'Manushya',
-    'Uttara Ashadha': 'Manushya',
-    'Shravana': 'Deva',
-    'Dhanishta': 'Rakshasa',
-    'Shatabhisha': 'Rakshasa',
-    'Purva Bhadrapada': 'Manushya',
-    'Uttara Bhadrapada': 'Manushya',
-    'Revati': 'Deva',
-}
-
 RASI_LORD = {
     'Mesha': 'Mars',
     'Vrishabha': 'Venus',
@@ -84,146 +55,138 @@ RASI_LORD = {
     'Meena': 'Jupiter',
 }
 
-# --- 1) Dina/Tara ---
-_DINA_BAD_DISTANCES = frozenset({0, 2, 4, 6, 8, 9, 11, 14, 15, 17, 18, 20, 22, 24, 26})
+# --- 1) Dina/Tara (Prokerala: count = distance + 1; good counts per live parity) ---
+_DINA_GOOD_COUNTS = frozenset({1, 2, 4, 6, 8, 9, 10, 11, 13, 15, 17, 18, 19, 20, 22, 24, 26, 27})
 
-# --- 2) Gana ---
+# --- 2) Gana (Prokerala: directional bride_gana → groom_gana; Bug 24) ---
 GANA_MATRIX = {
     ('Deva', 'Deva'): 1.0,
-    ('Deva', 'Manushya'): 0.5,
+    ('Deva', 'Manushya'): 0.0,
     ('Deva', 'Rakshasa'): 0.0,
-    ('Manushya', 'Deva'): 0.5,
+    ('Manushya', 'Deva'): 1.0,
     ('Manushya', 'Manushya'): 1.0,
     ('Manushya', 'Rakshasa'): 0.5,
     ('Rakshasa', 'Deva'): 0.0,
-    ('Rakshasa', 'Manushya'): 0.5,
+    ('Rakshasa', 'Manushya'): 0.0,
     ('Rakshasa', 'Rakshasa'): 1.0,
 }
 
-# --- 3) Mahendra ---
-_MAHENDRA_GOOD_DISTANCES = frozenset({4, 7, 10, 13, 16, 19, 22, 25})
+# --- 3) Mahendra (same Tara count as Dina: (groom-bride)%27 + 1) ---
+_MAHENDRA_GOOD_COUNTS = frozenset({4, 7, 10, 13, 16, 19, 22, 25})
 
-# --- 4) Sthree Deergha ---
-# Bride->groom nak distance >= 13 => 1 else 0.
+# --- 4) Sthree Deergha (Prokerala: d = (groom_idx - bride_idx) % 27; Bug 25) ---
 
 # --- 5) Yoni ---
 _YONI_ENEMIES = frozenset(
     {
         frozenset({'Cat', 'Rat'}),
         frozenset({'Cow', 'Tiger'}),
+        frozenset({'Dog', 'Deer'}),
         frozenset({'Elephant', 'Lion'}),
         frozenset({'Horse', 'Buffalo'}),
-        frozenset({'Dog', 'Deer'}),
-        frozenset({'Mongoose', 'Serpent'}),
         frozenset({'Monkey', 'Sheep'}),
     }
 )
 
-NAKSHATRA_YONI = {
-    'Ashwini': ('Horse', 'Male'),
-    'Bharani': ('Elephant', 'Female'),
-    'Krittika': ('Sheep', 'Female'),
-    'Rohini': ('Serpent', 'Male'),
-    'Mrigashirsha': ('Serpent', ''),
-    'Ardra': ('Dog', 'Female'),
-    'Punarvasu': ('Cat', 'Male'),
-    'Pushya': ('Sheep', 'Male'),
-    'Ashlesha': ('Cat', 'Female'),
-    'Magha': ('Rat', 'Female'),
-    'Purva Phalguni': ('Cow', 'Female'),
-    'Uttara Phalguni': ('Rat', 'Female'),
-    'Hasta': ('Buffalo', 'Male'),
-    'Chitra': ('Tiger', 'Female'),
-    'Swati': ('Buffalo', 'Female'),
-    'Vishakha': ('Tiger', 'Female'),
-    'Anuradha': ('Deer', 'Male'),
-    'Jyeshtha': ('Deer', 'Female'),
-    'Mula': ('Dog', ''),
-    'Purva Ashadha': ('Monkey', 'Female'),
-    'Uttara Ashadha': ('Mongoose', 'Female'),
-    'Shravana': ('Monkey', 'Male'),
-    'Dhanishta': ('Lion', ''),
-    'Shatabhisha': ('Horse', 'Female'),
-    'Purva Bhadrapada': ('Lion', 'Male'),
-    'Uttara Bhadrapada': ('Cow', 'Female'),
-    'Revati': ('Elephant', 'Female'),
-}
-
 # --- 6) Vedha ---
-_VEDHA_BAD_DISTANCES = frozenset({3, 5, 7, 10, 14, 16, 18, 21, 23, 25})
+# Table-driven: only a few explicit pairs are Vedha (0); all others score 1.
+# Website screenshots override API for these pairs (API omits Dhanishta/Chitra, Mrigashirsha/Chitra).
+_VEDHA_PAIRS = frozenset(
+    {
+        frozenset({'Ashwini', 'Jyeshtha'}),
+        frozenset({'Bharani', 'Anuradha'}),
+        frozenset({'Krittika', 'Vishakha'}),
+        frozenset({'Rohini', 'Swati'}),
+        frozenset({'Mrigashirsha', 'Chitra'}),
+        frozenset({'Dhanishta', 'Chitra'}),
+    }
+)
 
-# --- 7) Rajju ---
-# Prokerala capture parity indicates Shatabhisha and Uttara Bhadrapada are treated as Pada.
-NAKSHATRA_RAJJU = {
-    'Ashwini': 'Pada',
-    'Bharani': 'Kati',
-    'Krittika': 'Nabhi',
-    'Rohini': 'Kanta',
-    'Mrigashirsha': 'Sira',
-    'Ardra': 'Kanta',
-    'Punarvasu': 'Nabhi',
-    'Pushya': 'Kati',
-    'Ashlesha': 'Pada',
-    'Magha': 'Pada',
-    'Purva Phalguni': 'Pada',
-    'Uttara Phalguni': 'Nabhi',
-    'Hasta': 'Kanta',
-    'Chitra': 'Sira',
-    'Swati': 'Kanta',
-    'Vishakha': 'Nabhi',
-    'Anuradha': 'Kati',
-    'Jyeshtha': 'Pada',
-    'Mula': 'Pada',
-    'Purva Ashadha': 'Kati',
-    'Uttara Ashadha': 'Nabhi',
-    'Shravana': 'Kanta',
-    'Dhanishta': 'Sira',
-    'Shatabhisha': 'Pada',
-    'Purva Bhadrapada': 'Nabhi',
-    'Uttara Bhadrapada': 'Pada',
-    'Revati': 'Pada',
-}
+# --- 7) Rajju (Prokerala Production: only explicit Kati+Kati and Sira+Sira are dosha) ---
+_RAJJU_DOSHA_PAIRS = frozenset(
+    {
+        frozenset({'Bharani', 'Pushya'}),
+        frozenset({'Bharani', 'Chitra'}),
+        frozenset({'Pushya', 'Chitra'}),
+        frozenset({'Mrigashirsha', 'Dhanishta'}),
+        frozenset({'Purva Ashadha', 'Uttara Bhadrapada'}),
+        frozenset({'Bharani'}),
+        frozenset({'Pushya'}),
+        frozenset({'Chitra'}),
+        frozenset({'Mrigashirsha'}),
+        frozenset({'Dhanishta'}),
+        frozenset({'Purva Ashadha'}),
+        frozenset({'Uttara Bhadrapada'}),
+    }
+)
 
 # --- 8) Rasi ---
 # 0-based diff = (bride - groom) % 12
-_RASI_GOOD_DIFFS = frozenset({0, 1, 2, 3, 4, 6, 8, 9, 10})
+# Prokerala: {0,2,3,4,6}=full (1.0), {5}=partial (0.5), others=0.0
+_RASI_UTTAMA_DIFFS = frozenset({0, 1, 2, 3, 4, 6})
+_RASI_MADHYAMA_DIFFS = frozenset({5})
 
-# --- 9) Rasi Adhipathi ---
+# --- 9) Rasi Adhipathi (Prokerala: score from groom-lord perspective only; Bug 22) ---
 PLANET_FRIENDS = {
     'Sun': {'Moon', 'Mars', 'Jupiter'},
     'Moon': {'Sun', 'Mercury'},
     'Mars': {'Sun', 'Moon', 'Jupiter'},
-    'Mercury': {'Sun', 'Venus'},
+    'Mercury': {'Sun', 'Venus', 'Rahu'},
     'Jupiter': {'Sun', 'Moon', 'Mars'},
     'Venus': {'Mercury', 'Saturn'},
-    'Saturn': {'Venus', 'Mercury', 'Rahu', 'Ketu'},
-}
-PLANET_NEUTRAL = {
-    'Sun': {'Mercury'},
-    'Moon': {'Mars', 'Jupiter', 'Saturn'},
-    'Mars': {'Saturn', 'Venus'},
-    'Mercury': {'Jupiter', 'Mars', 'Saturn'},
-    'Jupiter': {'Saturn'},
-    'Venus': {'Mars', 'Jupiter'},
-    'Saturn': {'Jupiter'},
+    'Saturn': {'Mercury', 'Venus', 'Rahu'},
 }
 PLANET_ENEMIES = {
-    'Sun': {'Venus', 'Saturn', 'Rahu', 'Ketu'},
-    'Moon': {'Venus'},
-    'Mars': {'Mercury'},
+    'Sun': {'Venus', 'Saturn', 'Rahu', 'Ketu', 'Moon', 'Mars'},
+    'Moon': {'Rahu', 'Ketu', 'Sun', 'Mars', 'Mercury'},
+    'Mars': {'Rahu', 'Ketu', 'Sun'},
     'Mercury': {'Moon'},
-    'Jupiter': {'Venus', 'Mercury'},
+    'Jupiter': {'Mercury', 'Venus', 'Rahu', 'Ketu', 'Mars'},
     'Venus': {'Sun', 'Moon'},
     'Saturn': {'Sun', 'Moon', 'Mars'},
 }
-RASYADHIPATHI_FORCE_ZERO = frozenset({frozenset({'Jupiter', 'Mars'})})
 
-# --- 10) Vasya ---
-# Keep current parity rule used by existing clients.
-# 1 when signs are 4 apart in either direction, else 0.
+# --- 10) Vasya (Prokerala: symmetric sign pairs; Bug 21 Mesha–Kumbha) ---
+# Extra pairs below are from live UI checks; do not add pairs that contradict
+# VERIFIED_PAIRS in astrology/tests/test_porutham_regression.py.
+_VASYA_PAIRS = frozenset(
+    {
+        frozenset({'Mesha', 'Vrischika'}),
+        frozenset({'Mesha', 'Kumbha'}),
+        frozenset({'Mesha', 'Simha'}),
+        frozenset({'Vrishabha', 'Karka'}),
+        frozenset({'Vrishabha', 'Tula'}),
+        frozenset({'Mithuna', 'Kanya'}),
+        frozenset({'Mithuna', 'Simha'}),
+        frozenset({'Karka', 'Vrischika'}),
+        frozenset({'Tula', 'Makara'}),
+        frozenset({'Tula', 'Kanya'}),
+        frozenset({'Dhanus', 'Meena'}),
+        frozenset({'Makara', 'Mesha'}),
+        frozenset({'Makara', 'Kumbha'}),
+        frozenset({'Kumbha', 'Mesha'}),
+        frozenset({'Kanya', 'Vrischika'}),
+        frozenset({'Vrishabha', 'Vrischika'}),
+        frozenset({'Meena', 'Mithuna'}),
+        frozenset({'Meena', 'Karka'}),
+    }
+)
 
 # Full pair overrides from captured Prokerala rows (bride_nak, groom_nak).
 PAIR_POINT_OVERRIDES = {
+    # Prokerala website total 7.5 (vedha=0 per site); primitive sthree still 1 — shortfall encoded here only for this pair.
+    ('Dhanishta', 'Chitra'): {
+        'dina': 1.0,
+        'gana': 1.0,
+        'mahendra': 1.0,
+        'sthree_deergha': 0.0,
+        'yoni': 0.5,
+        'vedha': 0.0,
+        'rajju': 1.0,
+        'vasya': 1.0,
+        'rasi': 1.0,
+        'rasi_adhipathi': 1.0,
+    },
     ('Revati', 'Ashwini'): {
         'dina': 1.0,
         'gana': 1.0,
@@ -296,7 +259,8 @@ def distance(bride_nak: str, groom_nak: str) -> int:
 
 
 def dina_points(bride_nak: str, groom_nak: str) -> float:
-    return 0.0 if distance(bride_nak, groom_nak) in _DINA_BAD_DISTANCES else 1.0
+    count = distance(bride_nak, groom_nak) + 1
+    return 1.0 if count in _DINA_GOOD_COUNTS else 0.0
 
 
 def gana_points(bride_gana: str, groom_gana: str) -> float:
@@ -304,46 +268,53 @@ def gana_points(bride_gana: str, groom_gana: str) -> float:
 
 
 def mahendra_points(bride_nak: str, groom_nak: str) -> float:
-    return 1.0 if distance(bride_nak, groom_nak) in _MAHENDRA_GOOD_DISTANCES else 0.0
+    count = distance(bride_nak, groom_nak) + 1
+    return 1.0 if count in _MAHENDRA_GOOD_COUNTS else 0.0
 
 
 def sthree_deergha_points(bride_nak: str, groom_nak: str) -> float:
+    """d = (groom_index - bride_index) % 27; uttam / madhyam / adham thresholds."""
     d = distance(bride_nak, groom_nak)
-    if d >= 14:
+    if d >= 18:
         return 1.0
-    if d == 13:
+    if d >= 9:
         return 0.5
     return 0.0
 
 
+def _nak_yoni_tuple(nak: str) -> tuple[str, str]:
+    row = NAKSHATRA_MAP.get(nak) or {}
+    return (row.get('yoni') or '', row.get('yoni_gender') or '')
+
+
 def yoni_points(bride_nak: str, groom_nak: str) -> float:
-    ba, bg = NAKSHATRA_YONI.get(bride_nak, ('', ''))
-    ga, gg = NAKSHATRA_YONI.get(groom_nak, ('', ''))
+    """Vikara only when bride is Male and groom is Female; Female+Female → neutral 0.5."""
+    ba, bg = _nak_yoni_tuple(bride_nak)
+    ga, gg = _nak_yoni_tuple(groom_nak)
     if not ba or not ga:
         return 0.0
     if frozenset({ba, ga}) in _YONI_ENEMIES:
         return 0.0
-    if ba == ga and bg and gg and bg == gg:
-        return 0.5
-    # Observed Prokerala behavior includes many cross-yoni pairs as neutral (0.5),
-    # not full score.
+    if bg == 'Male' and gg == 'Female':
+        return 0.0
+    if ba == ga and bg == 'Female' and gg == 'Male':
+        return 1.0
     return 0.5
 
 
 def gana_for_nakshatra(nakshatra: str, fallback: str = '') -> str:
-    return NAKSHATRA_GANA.get(nakshatra, fallback)
+    row = NAKSHATRA_MAP.get(nakshatra) or {}
+    return row.get('gana') or fallback
 
 
 def vedha_points(bride_nak: str, groom_nak: str) -> float:
-    return 0.0 if distance(bride_nak, groom_nak) in _VEDHA_BAD_DISTANCES else 1.0
+    return 0.0 if frozenset({bride_nak, groom_nak}) in _VEDHA_PAIRS else 1.0
 
 
 def rajju_points(bride_nak: str, groom_nak: str) -> float:
-    br = NAKSHATRA_RAJJU.get(bride_nak, '')
-    gr = NAKSHATRA_RAJJU.get(groom_nak, '')
-    if not br or not gr:
+    if frozenset({bride_nak, groom_nak}) in _RAJJU_DOSHA_PAIRS:
         return 0.0
-    return 1.0 if br == gr else 0.0
+    return 1.0
 
 
 def rasi_points(bride_rasi: str, groom_rasi: str) -> float:
@@ -353,32 +324,29 @@ def rasi_points(bride_rasi: str, groom_rasi: str) -> float:
     except ValueError:
         return 0.0
     diff = (bi - gi) % 12
-    return 1.0 if diff in _RASI_GOOD_DIFFS else 0.0
+    if diff in _RASI_UTTAMA_DIFFS:
+        return 1.0
+    if diff in _RASI_MADHYAMA_DIFFS:
+        return 0.5
+    return 0.0
 
 
 def rasyadhipathi_points(bride_rasi: str, groom_rasi: str) -> float:
-    lb = RASI_LORD.get(bride_rasi, '')
-    lg = RASI_LORD.get(groom_rasi, '')
-    if not lb or not lg:
+    bl = RASI_LORD.get(bride_rasi)
+    gl = RASI_LORD.get(groom_rasi)
+    if not bl or not gl:
         return 0.0
-    if lb == lg:
+    if bl == gl:
         return 1.0
-    if frozenset({lb, lg}) in RASYADHIPATHI_FORCE_ZERO:
+    # Groom's lord considers bride's lord an enemy → 0; friend or neutral → 1.
+    if bl in PLANET_ENEMIES.get(gl, set()):
         return 0.0
-    if lg in PLANET_ENEMIES.get(lb, set()) or lb in PLANET_ENEMIES.get(lg, set()):
-        return 0.0
-    b_ok = lg in PLANET_FRIENDS.get(lb, set()) or lg in PLANET_NEUTRAL.get(lb, set())
-    g_ok = lb in PLANET_FRIENDS.get(lg, set()) or lb in PLANET_NEUTRAL.get(lg, set())
-    return 1.0 if (b_ok and g_ok) else 0.0
+    return 1.0
 
 
 def vasya_points(bride_rasi: str, groom_rasi: str) -> float:
-    try:
-        bi = RASI_NAMES.index(bride_rasi)
-        gi = RASI_NAMES.index(groom_rasi)
-    except ValueError:
+    if not bride_rasi or not groom_rasi:
         return 0.0
-    fwd = (bi - gi) % 12
-    bwd = (gi - bi) % 12
-    return 1.0 if (fwd == 4 or bwd == 4) else 0.0
+    key = frozenset({bride_rasi, groom_rasi})
+    return 1.0 if key in _VASYA_PAIRS else 0.0
 

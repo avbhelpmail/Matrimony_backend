@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import re
-from datetime import datetime
-
 from django.conf import settings
 from django.core.mail import send_mail
 from django.db import transaction
@@ -10,20 +7,39 @@ from django.db.models import Q
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
+from rest_framework.exceptions import ValidationError as DRFValidationError
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.models import User
+from core.phone import to_e164_display
+from admin_panel.audit_log.models import AuditLog
+from admin_panel.audit_log.utils import create_audit_log
 from admin_panel.auth.authentication import AdminJWTAuthentication
 from admin_panel.auth.models import AdminUser
-from admin_panel.bulk_upload.services import import_profile_row, mobile_exists_in_db, normalize_mobile
-from admin_panel.commissions.views import _branch_manager_code_or_error
+from admin_panel.profile_filters import apply_profile_list_filters
+from admin_panel.profile_porutham_filters import apply_porutham_match_filters
+from admin_panel.bulk_upload.services import normalize_mobile
+from admin_panel.commissions.views import (
+    _branch_manager_code_or_error,
+    _staff_profile_for_admin_user,
+)
 from admin_panel.permissions import IsBranchManager
-from admin_panel.profile_admin.patch_helpers import SECTION_HANDLERS
+from admin_panel.staff_profiles.registration import (
+    _first_drf_error,
+    apply_profile_sections,
+    create_user_and_profile_sections,
+    parse_request_data_and_files,
+    save_profile_uploads,
+    validate_core_create_fields,
+)
 from admin_panel.subscriptions.models import CustomerStaffAssignment
+from astrology.services.horoscope_profile_service import apply_profile_edit_horoscope
 from master.models import Branch as MasterBranch
 from profiles.models import UserPhotos, UserProfile
+from profiles.utils import get_profile_completion_data
 from profiles.views import _build_profile_data_for_user
 from wishlist.models import Wishlist
 
@@ -63,9 +79,14 @@ def _my_profiles_base_queryset():
             "user_religion__religion",
             "user_religion__caste_fk",
             "user_location",
+            "user_location__district",
             "user_personal",
+            "user_personal__marital_status",
             "user_education",
+            "user_education__highest_education",
+            "user_education__occupation",
             "user_photos",
+            "horoscope_profile",
             "staff_assignment__staff__branch",
         )
         .distinct()
@@ -143,8 +164,9 @@ def _wishlist_actor_for_panel_user(panel_user: AdminUser):
     normalized = normalize_mobile(mobile)
     if not normalized:
         return None
+    digits = normalized[-10:]
     return User.objects.filter(
-        Q(mobile=normalized) | Q(mobile=f"+91{normalized}") | Q(mobile=f"91{normalized}")
+        Q(mobile=normalized) | Q(mobile=f"91{digits}") | Q(mobile=digits)
     ).first()
 
 
@@ -269,9 +291,13 @@ class MyProfilesListView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        search = (request.query_params.get("search") or "").strip()
-        if search:
-            qs = qs.filter(Q(name__icontains=search) | Q(matri_id__icontains=search))
+        qs = apply_profile_list_filters(qs, request)
+        qs, perr = apply_porutham_match_filters(qs, request)
+        if perr:
+            return Response(
+                {"success": False, "error": {"code": 400, "message": perr}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         wishlist_actor = _wishlist_actor_for_panel_user(request.user)
         wishlist_user_ids = set()
@@ -318,6 +344,7 @@ class MyProfilesListView(APIView):
 class MyProfilesDetailView(APIView):
     authentication_classes = [AdminJWTAuthentication]
     permission_classes = [IsAuthenticated, IsBranchManager]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def get(self, request, matri_id):
         user, err = _resolve_user_or_error(request, matri_id)
@@ -347,25 +374,35 @@ class MyProfilesDetailView(APIView):
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        try:
+            data, files = parse_request_data_and_files(request)
+        except ValueError as exc:
+            return Response(
+                {"success": False, "error": {"code": 400, "message": str(exc)}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         profile, _ = UserProfile.objects.get_or_create(user=user)
-        if "admin_verified" in request.data:
-            profile.admin_verified = bool(request.data["admin_verified"])
-            profile.save(update_fields=["admin_verified", "updated_at"])
-        if "has_horoscope" in request.data:
-            profile.has_horoscope = bool(request.data["has_horoscope"])
-            profile.save(update_fields=["has_horoscope", "updated_at"])
-        for key, handler in SECTION_HANDLERS.items():
-            if key not in request.data:
-                continue
-            payload = request.data[key]
-            if payload is None:
-                continue
-            if key == "about_me" and isinstance(payload, str):
-                handler(user, {"about_me": payload})
-            else:
-                handler(user, payload)
-        data = _build_profile_data_for_user(user, request, include_contact=True, include_family=True)
-        return Response({"success": True, "message": "Profile updated successfully.", "data": data})
+        try:
+            with transaction.atomic():
+                if "admin_verified" in data:
+                    profile.admin_verified = bool(data["admin_verified"])
+                    profile.save(update_fields=["admin_verified", "updated_at"])
+                apply_profile_sections(user, data)
+                apply_profile_edit_horoscope(user, profile, data)
+        except DRFValidationError as exc:
+            return Response(
+                {
+                    "success": False,
+                    "error": {"code": 400, "message": _first_drf_error(exc)},
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        save_profile_uploads(user, files)
+        completion = get_profile_completion_data(user)
+        user.is_registration_profile_completed = completion["profile_status"] == "completed"
+        user.save(update_fields=["is_registration_profile_completed", "updated_at"])
+        payload = _build_profile_data_for_user(user, request, include_contact=True, include_family=True)
+        return Response({"success": True, "message": "Profile updated successfully.", "data": payload})
 
 
 class MyProfilesVerifyView(APIView):
@@ -560,12 +597,14 @@ class MyProfilesSendEmailView(APIView):
 class MyProfilesCreateView(APIView):
     authentication_classes = [AdminJWTAuthentication]
     permission_classes = [IsAuthenticated, IsBranchManager]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def post(self, request):
         _, err = _branch_manager_code_or_error(request)
         if err:
             return err
-        if not getattr(request.user, "branch_id", None):
+        branch_pk = getattr(request.user, "branch_id", None)
+        if not branch_pk:
             return Response(
                 {
                     "success": False,
@@ -574,52 +613,15 @@ class MyProfilesCreateView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        data = request.data
-        errors = {}
-        name = (data.get("name") or "").strip()
-        if not name:
-            errors["name"] = "Name is required."
+        try:
+            data, files = parse_request_data_and_files(request)
+        except ValueError as exc:
+            return Response(
+                {"success": False, "error": {"code": 400, "message": str(exc)}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        phone = (data.get("phone_number") or data.get("phone") or data.get("mobile") or "").strip()
-        if not phone:
-            errors["phone_number"] = "Phone number is required."
-            mobile = None
-        else:
-            mobile = normalize_mobile(phone)
-            if not mobile or len(mobile) != 10:
-                errors["phone_number"] = "Enter a valid 10-digit phone number."
-            elif mobile_exists_in_db(mobile):
-                errors["phone_number"] = "Phone number already registered."
-
-        gender = (data.get("gender") or "").strip().upper()
-        if not gender:
-            errors["gender"] = "Gender is required."
-        elif gender not in {"M", "F", "O"}:
-            errors["gender"] = "Gender must be M, F, or O."
-
-        dob = (data.get("dob") or "").strip()
-        if not dob:
-            errors["dob"] = "Date of birth is required."
-            dob_iso = None
-        elif not re.match(r"^\d{2}-\d{2}-\d{4}$", dob):
-            errors["dob"] = "Invalid date format. Use DD-MM-YYYY."
-            dob_iso = None
-        else:
-            try:
-                dob_iso = datetime.strptime(dob, "%d-%m-%Y").date().isoformat()
-            except ValueError:
-                errors["dob"] = "Invalid date format. Use DD-MM-YYYY."
-                dob_iso = None
-
-        email = (data.get("email") or "").strip()
-        if email:
-            from django.core.exceptions import ValidationError
-            from django.core.validators import validate_email
-            try:
-                validate_email(email)
-            except ValidationError:
-                errors["email"] = "Invalid email address."
-
+        errors, norm = validate_core_create_fields(data)
         if errors:
             first = next(iter(errors))
             return Response(
@@ -627,36 +629,54 @@ class MyProfilesCreateView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        payload = dict(data)
-        payload["name"] = name
-        payload["mobile"] = mobile
-        payload["gender"] = gender
-        payload["dob"] = dob_iso
-        if email:
-            payload["email"] = email
+        # Assign the new member to the branch manager's own staff profile so that
+        # subsequent plan purchases auto-credit the manager's commission (same flow as staff).
+        manager_staff = _staff_profile_for_admin_user(request.user)
 
         try:
-            with transaction.atomic():
-                import_profile_row(payload, request.user.branch_id)
+            user = create_user_and_profile_sections(
+                name=norm["name"],
+                mobile=norm["mobile"],
+                gender=norm["gender"],
+                dob_iso=norm["dob_iso"],
+                email=norm["email"],
+                branch_pk=branch_pk,
+                data=data,
+                files=files,
+                staff=manager_staff,
+            )
+        except DRFValidationError as exc:
+            return Response(
+                {"success": False, "error": {"code": 400, "message": _first_drf_error(exc)}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         except Exception as exc:
             return Response(
                 {"success": False, "error": {"code": 400, "message": str(exc)}},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        user = User.objects.filter(
-            Q(mobile=mobile) | Q(mobile=f"+91{mobile}") | Q(mobile=f"91{mobile}")
-        ).order_by("-created_at").first()
-        if not user:
-            return Response(
-                {"success": False, "error": {"code": 500, "message": "Profile created but user not found"}},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+        actor_nm = (getattr(request.user, "name", "") or "").strip()
+        create_audit_log(
+            request,
+            action=AuditLog.ACTION_CREATE_PROFILE,
+            resource=f"profile:{user.matri_id}",
+            details=f"{actor_nm} created profile for {user.name}.",
+            target_profile_name=(user.name or "").strip(),
+            action_type=AuditLog.ACTION_TYPE_CREATE_PROFILE,
+        )
         return Response(
             {
                 "success": True,
                 "message": f"Profile created successfully. Matri ID: {user.matri_id}.",
-                "data": {"matri_id": user.matri_id, "name": user.name, "phone": user.phone_number},
+                "data": {
+                    "matri_id": user.matri_id,
+                    "name": user.name,
+                    "phone": to_e164_display(user.mobile),
+                    "profile_completion_percentage": get_profile_completion_data(user)[
+                        "profile_completion_percentage"
+                    ],
+                },
             },
             status=status.HTTP_201_CREATED,
         )

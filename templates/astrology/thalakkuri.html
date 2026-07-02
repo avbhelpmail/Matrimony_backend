@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="ml">
+<head>
+<meta charset="UTF-8">
+<style>
+@page {
+  size: A4;
+  margin: 10mm 12mm 10mm 12mm;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  font-family: {{ mal_font_family }};
+  font-size: 12pt;
+  font-weight: normal;
+  color: #000;
+  background: #fff;
+  line-height: 1.15;
+}
+.page { width: 100%; }
+
+/* ── Page header (above main content frame) ── */
+.page-header {
+  margin-bottom: 5px;
+}
+.header-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 4mm;
+  min-height: 28mm;
+}
+.header-img {
+  width: 26mm;
+  height: 26mm;
+  object-fit: contain;
+  object-position: center top;
+  flex: 0 0 26mm;
+}
+.header-top-spacer {
+  flex: 1 1 auto;
+  min-width: 4mm;
+}
+.header-top-right {
+  display: flex;
+  align-items: flex-start;
+  gap: 4mm;
+  flex: 0 1 auto;
+  max-width: 70%;
+}
+.astrologer-address {
+  flex: 1 1 auto;
+  text-align: center;
+  font-family: Verdana, Arial, sans-serif;
+  color: #000;
+  line-height: 1.35;
+  padding-top: 1mm;
+}
+.addr-name {
+  font-size: 16px;
+  font-weight: bold;
+  line-height: 1.3;
+  margin-bottom: 2px;
+}
+.addr-line {
+  font-size: 12px;
+  font-weight: normal;
+  line-height: 1.4;
+}
+.header-invocation {
+  text-align: center;
+  font-size: 12pt;
+  font-weight: bold;
+  margin-top: 3mm;
+  margin-bottom: 3mm;
+  padding: 0 26mm;
+}
+.header-divider {
+  border-bottom: 0.5pt solid #999;
+  margin-bottom: 4px;
+}
+
+/* ── Main bordered frame (Jyothishadeepti style) ── */
+.content-frame {
+  border: 0.5pt solid #000;
+  padding: 4mm 5mm 5mm;
+}
+
+.title-box {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  border: 0.5pt solid #000;
+  padding: 3mm 4mm;
+  margin-bottom: 6px;
+}
+.header-title {
+  font-size: 14pt;
+  font-weight: bold;
+  line-height: 1.25;
+  flex: 1 1 auto;
+}
+.header-meta {
+  text-align: right;
+  font-size: 12pt;
+  line-height: 1.45;
+  flex: 0 1 auto;
+  white-space: nowrap;
+}
+.header-meta .meta-name {
+  font-size: 12pt;
+  line-height: 1.45;
+}
+.header-meta .meta-place {
+  font-size: 12pt;
+  line-height: 1.45;
+}
+
+/* ── Birth paragraph ── */
+.para {
+  text-align: justify;
+  font-size: 12pt;
+  line-height: 1.55;
+  margin-bottom: 10px;
+}
+
+/* ── Horoscope charts: 2 on top row, 1 centered below ── */
+.charts-section {
+  margin-top: 6px;
+}
+.charts-row {
+  display: flex;
+  flex-wrap: nowrap;
+  justify-content: center;
+  align-items: flex-end;
+  gap: 6mm;
+  width: 100%;
+}
+.charts-row-bottom {
+  margin-top: 5mm;
+}
+.chart-wrap {
+  width: 56mm;
+  flex: 0 0 56mm;
+  text-align: center;
+}
+.chart-square {
+  width: 56mm;
+  height: 56mm;
+  box-sizing: border-box;
+  border: 0.5pt solid #000;
+  margin: 0 auto;
+  overflow: hidden;
+}
+.chart-table {
+  width: 100%;
+  height: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  border: 0;
+  margin: 0;
+}
+.chart-table col.chart-col { width: 25%; }
+.chart-table tr { height: 25%; }
+.chart-table td {
+  width: 25%;
+  height: 25%;
+  border: 0.5pt solid #000;
+  vertical-align: middle;
+  text-align: center;
+  padding: 2px 1px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.chart-table td.lagna {
+  background: #f5f5f5;
+}
+.pt {
+  text-align: center;
+  font-size: 11pt;
+  font-weight: normal;
+  line-height: 1.2;
+  color: #000;
+  word-break: break-word;
+}
+.center-td {
+  border: 0.5pt solid #000;
+  vertical-align: middle;
+  text-align: center;
+  font-size: 12pt;
+  font-weight: bold;
+  line-height: 1.2;
+  padding: 4px 2px;
+}
+
+.ayan-row {
+  text-align: right;
+  font-size: 12pt;
+  margin-top: 6px;
+  clear: both;
+}
+
+.footer {
+  text-align: center;
+  font-family: Verdana, Arial, sans-serif;
+  font-size: 8.2pt;
+  color: #000;
+  margin-top: 6px;
+  padding-top: 3px;
+}
+</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- HEADER -->
+  <div class="page-header">
+    <div class="header-top">
+      <img class="header-img" src="ganapathi.jpeg" alt="">
+      <div class="header-top-spacer"></div>
+      <div class="header-top-right">
+        <div class="astrologer-address">
+          <div class="addr-name">RAMANAN P M</div>
+          <div class="addr-line">NEAR PRIVATE BUS STAND, CHERTHALA</div>
+          <div class="addr-line">ALAPPUZHA, KERALA, INDIA</div>
+          <div class="addr-line">Ph: 9961556639, 8921726855</div>
+        </div>
+        <img class="header-img" src="hanuman.jpeg" alt="">
+      </div>
+    </div>
+    <div class="header-invocation">ഹരിശ്രീ ഗണപതയേ നമഃ</div>
+    <div class="header-divider"></div>
+  </div>
+
+  <div class="content-frame">
+
+    <div class="title-box">
+      <div class="header-title">ജ്യോതിഷദീപം പഞ്ചാംഗം തലക്കുറി</div>
+      <div class="header-meta">
+        <div class="meta-name">പേര്: {{ hp.pr_name }}</div>
+        <div class="meta-place">സ്ഥലം: {% if birth_place %}{{ birth_place|upper }}, {% endif %}Lat: {{ lat_dms }}N, Lon: {{ lon_dms }}E</div>
+      </div>
+    </div>
+
+    <div class="para">
+      {{ ayanam }}, {{ season }}ഋതുവിൽ, {{ sun_rasi_phrase }}യും, {{ guru_rasi_phrase }}യും നിന്ന
+      ക്രിസ്തുവർഷം {{ hp.pr_dob.year }} {{ greg_month_ml }} {{ hp.pr_dob.day }} -ാം തീയതിയും,
+      ശകവർഷം {{ saka_year }} {{ saka_month }} {{ saka_day }} -ാം തീയതിയും ചേർന്ന,
+      കൊല്ലവർഷം {{ kollam_year }} {{ kollam_month }} {{ kollam_day }} -ാം തീയതി,
+      {{ kali_dinam }} -ാം കലിദിനത്തിൽ {{ weekday_ml }}വാരെ
+      {{ star_ml }} നക്ഷത്രത്തിൽ {{ star_pada_ml }}പാദവും,
+      {{ tithi }} {{ karana_phrase }}, {{ yoga }}നിത്യയോഗവും
+      കൂടിയ ശുഭദിനത്തിൽ {{ kollam_year }} {{ kollam_month }} {{ kollam_day }}( സമയം: {{ tob_ml }})
+      ചന്ദ്രൻ {{ moon_rasi_ml }}ക്കൂറിൽ നിൽക്കെ {{ lagnam_rasi_ml }}ലഗ്നം {{ lagna_degree_ml }}
+      {{ gana_ml }}ഗണത്തിൽ {{ gender_ml }}.
+      ഗർഭശിഷ്ടദശ {{ dasa_lord_ml }}, {{ dasa_display_ml }}യും,
+      അന്നേ ദിവസം സൂര്യോദയം {{ sunrise }}നും, അസ്തമനം {{ sunset }}നും,
+      ദിനാന്തം {{ dinantham }}നും ആകുന്നു.
+    </div>
+
+    <!-- Charts: rasi + navamsa on first row, bhava centered below -->
+    <div class="charts-section">
+    <div class="charts-row charts-row-top">
+
+      <div class="chart-wrap">
+        <div class="chart-square">
+          <table class="chart-table">
+            <colgroup>
+              <col class="chart-col"><col class="chart-col"><col class="chart-col"><col class="chart-col">
+            </colgroup>
+            {% for row in rasi_rows %}
+            <tr>
+              {% for cell in row %}
+                {% if cell.type == 'center' %}
+                  {% if forloop.parentloop.counter == 2 and forloop.counter == 2 %}
+                    <td colspan="2" rowspan="2" class="center-td">രാശി</td>
+                  {% endif %}
+                {% else %}
+                  <td class="{% if cell.is_lagna %}lagna{% endif %}">
+                    <div class="pt">{{ cell.planets }}</div>
+                  </td>
+                {% endif %}
+              {% endfor %}
+            </tr>
+            {% endfor %}
+          </table>
+        </div>
+      </div>
+
+      <div class="chart-wrap">
+        <div class="chart-square">
+          <table class="chart-table">
+            <colgroup>
+              <col class="chart-col"><col class="chart-col"><col class="chart-col"><col class="chart-col">
+            </colgroup>
+            {% for row in amsa_rows %}
+            <tr>
+              {% for cell in row %}
+                {% if cell.type == 'center' %}
+                  {% if forloop.parentloop.counter == 2 and forloop.counter == 2 %}
+                    <td colspan="2" rowspan="2" class="center-td">നവാംശം</td>
+                  {% endif %}
+                {% else %}
+                  <td class="{% if cell.is_lagna %}lagna{% endif %}">
+                    <div class="pt">{{ cell.planets }}</div>
+                  </td>
+                {% endif %}
+              {% endfor %}
+            </tr>
+            {% endfor %}
+          </table>
+        </div>
+      </div>
+
+    </div>
+
+    <div class="charts-row charts-row-bottom">
+
+      <div class="chart-wrap">
+        <div class="chart-square">
+          <table class="chart-table">
+            <colgroup>
+              <col class="chart-col"><col class="chart-col"><col class="chart-col"><col class="chart-col">
+            </colgroup>
+            {% for row in bhav_rows %}
+            <tr>
+              {% for cell in row %}
+                {% if cell.type == 'center' %}
+                  {% if forloop.parentloop.counter == 2 and forloop.counter == 2 %}
+                    <td colspan="2" rowspan="2" class="center-td">ഭാവം</td>
+                  {% endif %}
+                {% else %}
+                  <td class="{% if cell.is_lagna %}lagna{% endif %}">
+                    <div class="pt">{{ cell.planets }}</div>
+                  </td>
+                {% endif %}
+              {% endfor %}
+            </tr>
+            {% endfor %}
+          </table>
+        </div>
+      </div>
+
+    </div>
+    </div>
+
+    <div class="ayan-row">
+      അയനാംശം (എൻ. സി. ലാഹിരി): {{ ayanamsa }}
+    </div>
+  </div>
+
+  <div class="footer">
+    Aiswarya Matrimonials &bull; {{ hp.pr_name }} &bull; {{ dob_display }}
+  </div>
+
+</div>
+</body>
+</html>

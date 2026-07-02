@@ -11,11 +11,12 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.models import User
+from core.datetime_ranges import filter_created_in_date_range, filter_created_on_date
 from admin_panel.auth.authentication import AdminJWTAuthentication
 from admin_panel.auth.models import AdminUser
 from admin_panel.auth.serializers import normalize_admin_role
 from admin_panel.commissions.models import Commission
-from admin_panel.enquiries.models import Enquiry
+from admin_panel.enquiries.models import Enquiry, EnquiryNote
 from admin_panel.enquiries.scoping import admin_branch_for_manager
 from core.permissions import IsStaffOrAdmin
 from master.models import Branch
@@ -55,6 +56,28 @@ def _growth_percent(current: Decimal, previous: Decimal) -> float:
     return round(((current - previous) / previous) * 100.0, 1)
 
 
+def _relative_time_label(ts):
+    if not ts:
+        return ""
+    now = timezone.now()
+    delta = now - ts
+    seconds = int(delta.total_seconds())
+    if seconds < 60:
+        return "just now"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes} min ago"
+    hours = minutes // 60
+    if hours < 24:
+        return f"{hours} hr ago"
+    days = hours // 24
+    if days == 1:
+        return "Yesterday"
+    if days < 7:
+        return f"{days} days ago"
+    return ts.strftime("%d-%m-%Y")
+
+
 class SummaryView(APIView):
     authentication_classes = [AdminJWTAuthentication]
     permission_classes = [IsAuthenticated, IsStaffOrAdmin]
@@ -74,30 +97,30 @@ class SummaryView(APIView):
             prev_month_start = _add_months(month_start, -1)
 
             my_profiles = CustomerStaffAssignment.objects.filter(staff=staff_profile).count()
-            curr_profiles = CustomerStaffAssignment.objects.filter(
-                staff=staff_profile,
-                created_at__date__gte=month_start,
-                created_at__date__lt=next_month,
+            curr_profiles = filter_created_in_date_range(
+                CustomerStaffAssignment.objects.filter(staff=staff_profile),
+                'created_at', month_start, next_month,
             ).count()
-            prev_profiles = CustomerStaffAssignment.objects.filter(
-                staff=staff_profile,
-                created_at__date__gte=prev_month_start,
-                created_at__date__lt=month_start,
+            prev_profiles = filter_created_in_date_range(
+                CustomerStaffAssignment.objects.filter(staff=staff_profile),
+                'created_at', prev_month_start, month_start,
             ).count()
 
-            curr_txns = Transaction.objects.filter(
-                payment_status=Transaction.STATUS_SUCCESS,
-                transaction_type=Transaction.TYPE_PLAN_PURCHASE,
-                user__staff_assignment__staff=staff_profile,
-                created_at__date__gte=month_start,
-                created_at__date__lt=next_month,
+            curr_txns = filter_created_in_date_range(
+                Transaction.objects.filter(
+                    payment_status=Transaction.STATUS_SUCCESS,
+                    transaction_type=Transaction.TYPE_PLAN_PURCHASE,
+                    user__staff_assignment__staff=staff_profile,
+                ),
+                'created_at', month_start, next_month,
             )
-            prev_txns = Transaction.objects.filter(
-                payment_status=Transaction.STATUS_SUCCESS,
-                transaction_type=Transaction.TYPE_PLAN_PURCHASE,
-                user__staff_assignment__staff=staff_profile,
-                created_at__date__gte=prev_month_start,
-                created_at__date__lt=month_start,
+            prev_txns = filter_created_in_date_range(
+                Transaction.objects.filter(
+                    payment_status=Transaction.STATUS_SUCCESS,
+                    transaction_type=Transaction.TYPE_PLAN_PURCHASE,
+                    user__staff_assignment__staff=staff_profile,
+                ),
+                'created_at', prev_month_start, month_start,
             )
 
             subscriptions_this_month = curr_txns.count()
@@ -106,20 +129,22 @@ class SummaryView(APIView):
             revenue_prev_month = prev_txns.aggregate(v=Coalesce(Sum("total_amount"), Decimal("0")))["v"] or Decimal("0")
 
             comm_curr = (
-                Commission.objects.filter(
-                    staff=staff_profile,
-                    status__in=[Commission.STATUS_APPROVED, Commission.STATUS_PAID],
-                    created_at__date__gte=month_start,
-                    created_at__date__lt=next_month,
+                filter_created_in_date_range(
+                    Commission.objects.filter(
+                        staff=staff_profile,
+                        status__in=[Commission.STATUS_APPROVED, Commission.STATUS_PAID],
+                    ),
+                    'created_at', month_start, next_month,
                 ).aggregate(v=Coalesce(Sum("commission_amt"), Decimal("0")))["v"]
                 or Decimal("0")
             )
             comm_prev = (
-                Commission.objects.filter(
-                    staff=staff_profile,
-                    status__in=[Commission.STATUS_APPROVED, Commission.STATUS_PAID],
-                    created_at__date__gte=prev_month_start,
-                    created_at__date__lt=month_start,
+                filter_created_in_date_range(
+                    Commission.objects.filter(
+                        staff=staff_profile,
+                        status__in=[Commission.STATUS_APPROVED, Commission.STATUS_PAID],
+                    ),
+                    'created_at', prev_month_start, month_start,
                 ).aggregate(v=Coalesce(Sum("commission_amt"), Decimal("0")))["v"]
                 or Decimal("0")
             )
@@ -147,18 +172,21 @@ class SummaryView(APIView):
         next_month = _add_months(month_start, 1)
 
         total_users = User.objects.count()
-        todays_registrations = User.objects.filter(created_at__date=today).count()
-        active_profiles = User.objects.filter(is_registration_profile_completed=True).count()
+        todays_registrations = filter_created_on_date(User.objects.all(), 'created_at', today).count()
+        active_profiles = User.objects.filter(
+            role="user", is_active=True, is_blocked=False
+        ).count()
 
         total_subscriptions = _active_subscription_qs(today).count()
 
         # MRR: treat as "current month plan revenue" (sum of successful plan_purchase total_amount)
         mrr = (
-            Transaction.objects.filter(
-                payment_status=Transaction.STATUS_SUCCESS,
-                transaction_type=Transaction.TYPE_PLAN_PURCHASE,
-                created_at__date__gte=month_start,
-                created_at__date__lt=next_month,
+            filter_created_in_date_range(
+                Transaction.objects.filter(
+                    payment_status=Transaction.STATUS_SUCCESS,
+                    transaction_type=Transaction.TYPE_PLAN_PURCHASE,
+                ),
+                'created_at', month_start, next_month,
             ).aggregate(v=Coalesce(Sum("total_amount"), Decimal("0")))["v"]
             or Decimal("0")
         )
@@ -203,11 +231,12 @@ class MonthlyRevenueView(APIView):
             end_exclusive = _add_months(months[-1], 1)
 
             rows = (
-                Commission.objects.filter(
-                    staff=staff_profile,
-                    status__in=[Commission.STATUS_APPROVED, Commission.STATUS_PAID],
-                    created_at__date__gte=start,
-                    created_at__date__lt=end_exclusive,
+                filter_created_in_date_range(
+                    Commission.objects.filter(
+                        staff=staff_profile,
+                        status__in=[Commission.STATUS_APPROVED, Commission.STATUS_PAID],
+                    ),
+                    'created_at', start, end_exclusive,
                 )
                 .annotate(month=TruncMonth("created_at"))
                 .values("month")
@@ -230,8 +259,10 @@ class MonthlyRevenueView(APIView):
         end_exclusive = _add_months(months[-1], 1)
 
         rows = (
-            Transaction.objects.filter(payment_status=Transaction.STATUS_SUCCESS)
-            .filter(created_at__date__gte=start, created_at__date__lt=end_exclusive)
+            filter_created_in_date_range(
+                Transaction.objects.filter(payment_status=Transaction.STATUS_SUCCESS),
+                'created_at', start, end_exclusive,
+            )
             .annotate(month=TruncMonth("created_at"))
             .values("month")
             .annotate(total=Coalesce(Sum("total_amount"), Decimal("0")))
@@ -260,11 +291,13 @@ class SubscriptionGrowthView(APIView):
         end_exclusive = _add_months(months[-1], 1)
 
         rows = (
-            Transaction.objects.filter(
-                payment_status=Transaction.STATUS_SUCCESS,
-                transaction_type=Transaction.TYPE_PLAN_PURCHASE,
+            filter_created_in_date_range(
+                Transaction.objects.filter(
+                    payment_status=Transaction.STATUS_SUCCESS,
+                    transaction_type=Transaction.TYPE_PLAN_PURCHASE,
+                ),
+                'created_at', start, end_exclusive,
             )
-            .filter(created_at__date__gte=start, created_at__date__lt=end_exclusive)
             .annotate(month=TruncMonth("created_at"))
             .values("month")
             .annotate(count=Count("id"))
@@ -296,7 +329,7 @@ class BranchPerformanceView(APIView):
             .order_by()
         )
         # Django <5 doesn't support Count(filter=None) for conditional; do separate query for today:
-        today_users = User.objects.filter(created_at__date=today).values("branch_id").annotate(c=Count("id"))
+        today_users = filter_created_on_date(User.objects.all(), 'created_at', today).values("branch_id").annotate(c=Count("id"))
         today_by_branch = {r["branch_id"]: int(r["c"]) for r in today_users}
 
         users_by_branch = {r["branch_id"]: int(r["total_users"]) for r in users}
@@ -369,27 +402,102 @@ class RecentActivityView(APIView):
                     {"success": False, "error": {"code": 400, "message": "Staff profile not found."}},
                     status=400,
                 )
-            logs = (
-                NotificationLog.objects.filter(
-                    is_deleted=False,
-                    user__staff_assignment__staff=staff_profile,
-                )
-                .order_by("-sent_at")
-                .values("id", "channel", "recipient", "success", "sent_at")[:10]
+            activities = []
+
+            assignments = (
+                CustomerStaffAssignment.objects.filter(staff=staff_profile)
+                .select_related("user")
+                .order_by("-created_at")[:10]
             )
-            results = []
-            for l in logs:
-                sent_at = l["sent_at"]
-                results.append(
+            for a in assignments:
+                activities.append(
                     {
-                        "id": l["id"],
-                        "type": "notification",
-                        "channel": l["channel"],
-                        "recipient": l["recipient"],
-                        "success": bool(l["success"]),
-                        "created_at": sent_at.strftime("%d-%m-%Y") if sent_at else "",
+                        "id": f"profile-{a.id}",
+                        "type": "profile",
+                        "message": f"Created profile for {a.user.name or a.user.matri_id}",
+                        "created_at": a.created_at,
                     }
                 )
+
+            sales = (
+                Transaction.objects.filter(
+                    payment_status=Transaction.STATUS_SUCCESS,
+                    transaction_type=Transaction.TYPE_PLAN_PURCHASE,
+                    user__staff_assignment__staff=staff_profile,
+                )
+                .select_related("user", "plan")
+                .order_by("-created_at")[:10]
+            )
+            for s in sales:
+                plan_name = s.plan.name if getattr(s, "plan_id", None) and s.plan else "subscription"
+                activities.append(
+                    {
+                        "id": f"sale-{s.id}",
+                        "type": "subscription_sale",
+                        "message": f"Sold {plan_name} subscription to {s.user.name or s.user.matri_id}",
+                        "created_at": s.created_at,
+                    }
+                )
+
+            enquiries = (
+                Enquiry.objects.filter(assigned_to=request.user)
+                .order_by("-created_at")
+                .values("id", "name", "status", "created_at")[:10]
+            )
+            for e in enquiries:
+                activities.append(
+                    {
+                        "id": f"enquiry-{e['id']}",
+                        "type": "enquiry",
+                        "message": f"Created enquiry for {e['name']}",
+                        "created_at": e["created_at"],
+                    }
+                )
+
+            notes = (
+                EnquiryNote.objects.filter(created_by=request.user)
+                .select_related("enquiry")
+                .order_by("-created_at")[:10]
+            )
+            for n in notes:
+                activities.append(
+                    {
+                        "id": f"note-{n.id}",
+                        "type": "follow_up_note",
+                        "message": f"Added follow-up note for {n.enquiry.name}",
+                        "created_at": n.created_at,
+                    }
+                )
+
+            commissions = (
+                Commission.objects.filter(staff=staff_profile)
+                .select_related("customer")
+                .order_by("-created_at")[:10]
+            )
+            for c in commissions:
+                activities.append(
+                    {
+                        "id": f"commission-{c.id}",
+                        "type": "commission",
+                        "message": f"Commission {c.status} for {c.customer.name or c.customer.matri_id}",
+                        "created_at": c.created_at,
+                    }
+                )
+
+            activities.sort(key=lambda x: x["created_at"] or timezone.now(), reverse=True)
+            results = []
+            for item in activities[:10]:
+                ts = item["created_at"]
+                results.append(
+                    {
+                        "id": item["id"],
+                        "type": item["type"],
+                        "message": item["message"],
+                        "created_at": ts.isoformat() if ts else "",
+                        "relative_time": _relative_time_label(ts),
+                    }
+                )
+
             return Response({"success": True, "data": {"logs": results}})
 
         logs = (

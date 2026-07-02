@@ -14,6 +14,7 @@ from rest_framework_simplejwt.views import TokenRefreshView
 
 from .serializers import (
     RegisterSerializer,
+    ResendOTPSerializer,
     VerifyOTPSerializer,
     get_verify_otp_response_data,
     RegisterMobileSerializer,
@@ -23,14 +24,17 @@ from .serializers import (
     LoginSerializer,
     PasswordResetSerializer,
     PasswordConfirmSerializer,
+    get_user_by_mobile_variants,
 )
 from .services import (
     generate_otp,
     verify_otp,
     check_otp_rate_limit,
+    check_resend_otp_rate_limit,
     set_pending_registration,
 )
 from .models import User
+from admin_panel.audit_log.utils import create_audit_log
 
 
 def _send_otp_mobile(mobile: str, otp: str):
@@ -59,6 +63,16 @@ def _send_otp_email(email: str, otp: str):
 def _tokens_for_user(user):
     refresh = RefreshToken.for_user(user)
     return {'access': str(refresh.access_token), 'refresh': str(refresh)}
+
+
+def _blocked_response(user):
+    """Return a 403 response if the user is blocked by admin, else None."""
+    if getattr(user, 'is_blocked', False):
+        return Response({
+            'success': False,
+            'error': {'code': 403, 'message': 'Your account has been blocked.'},
+        }, status=status.HTTP_403_FORBIDDEN)
+    return None
 
 
 def _set_refresh_cookie(response, refresh_token):
@@ -100,13 +114,15 @@ class RegisterView(APIView):
                 'success': False,
                 'error': {'code': 429, 'message': msg},
             }, status=status.HTTP_429_TOO_MANY_REQUESTS)
-        if User.objects.filter(mobile=phone, mobile_verified=True).exists():
+        existing_verified = get_user_by_mobile_variants(phone)
+        if existing_verified and existing_verified.mobile_verified:
             return Response({
                 'success': False,
                 'error': {'code': 400, 'message': 'Phone number already registered'},
             }, status=status.HTTP_400_BAD_REQUEST)
         # Remove incomplete registrations so the DB has no account until OTP verification.
-        User.objects.filter(mobile=phone, mobile_verified=False).delete()
+        for mobile_val in {phone, f"91{phone[-10:]}", phone[-10:]}:
+            User.objects.filter(mobile=mobile_val, mobile_verified=False).delete()
         profile_for = data.get('profile_for') or None
         email = data.get('email') or None
         set_pending_registration(
@@ -136,13 +152,67 @@ class RegisterView(APIView):
         return Response(payload, status=status.HTTP_200_OK)
 
 
+class ResendOTPView(APIView):
+    """
+    POST /api/v1/auth/resend-otp/
+    Body: phone_number (E164). Sends a new OTP (rate-limited). Identifier:
+      - mobile_verified user -> mobile:{phone} (login / verify-mobile / login)
+      - otherwise -> phone:{phone} (signup / verify-otp), including cold resend when Redis
+        pending data was lost or user has not called register/ yet.
+    """
+
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        ser = ResendOTPSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        phone = ser.validated_data["phone_number"]
+
+        user = get_user_by_mobile_variants(phone)
+        if user and not user.mobile_verified:
+            user = None
+
+        if user:
+            blocked = _blocked_response(user)
+            if blocked:
+                return blocked
+
+        allowed, msg = check_resend_otp_rate_limit(phone)
+        if not allowed:
+            return Response(
+                {
+                    "success": False,
+                    "error": {"code": 429, "message": msg},
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        # Verified member: same key as register/mobile/ + login.
+        # Not verified (pending or no row / lost cache): same key as register/ + verify-otp.
+        identifier = f"mobile:{phone}" if user else f"phone:{phone}"
+        otp = generate_otp(identifier)
+        _send_otp_mobile(phone, otp)
+
+        payload = {
+            "success": True,
+            "message": "OTP has been sent to your phone number.",
+            "data": {
+                "phone_number": phone,
+                "otp_sent": True,
+            },
+        }
+        if getattr(settings, "DEBUG", False):
+            payload["data"]["otp"] = otp
+        return Response(payload, status=status.HTTP_200_OK)
+
+
 class VerifyOTPView(APIView):
     """
     POST /api/v1/auth/verify-otp/
     Body: phone_number, otp.
     Returns: access_token, refresh_token (and in cookie if configured), matri_id,
-             is_registered, is_registration_profile_completed, profile_status,
-             profile_steps, profile_completion_percentage, next_step.
+             is_registered, is_registration_profile_completed, profile_preferences,
+             profile_status, profile_steps, profile_completion_percentage, next_step.
     """
     permission_classes = [AllowAny]
 
@@ -166,6 +236,12 @@ class VerifyOTPView(APIView):
         }, status=status.HTTP_200_OK)
         if getattr(settings, 'JWT_REFRESH_COOKIE_NAME', None):
             _set_refresh_cookie(response, tokens['refresh'])
+        create_audit_log(
+            request,
+            action='otp_verify',
+            resource=f'user:{user.id}',
+            details='User OTP verified successfully.',
+        )
         return response
 
 
@@ -176,12 +252,17 @@ class RegisterMobileView(APIView):
         ser = RegisterMobileSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         mobile = ser.validated_data['mobile']
-        user = User.objects.filter(mobile=mobile, mobile_verified=True).first()
+        user = get_user_by_mobile_variants(mobile)
+        if user and not user.mobile_verified:
+            user = None
         if not user:
             return Response({
                 'success': False,
                 'error': {'code': 404, 'message': 'No registered account found with this mobile number. Please register first.'},
             }, status=status.HTTP_404_NOT_FOUND)
+        blocked = _blocked_response(user)
+        if blocked:
+            return blocked
         identifier = f'mobile:{mobile}'
         otp = generate_otp(identifier)
         _send_otp_mobile(mobile, otp)
@@ -216,14 +297,24 @@ class VerifyMobileView(APIView):
                 'success': False,
                 'error': {'message': msg},
             }, status=status.HTTP_400_BAD_REQUEST)
-        user, created = User.objects.get_or_create(
-            mobile=mobile,
-            defaults={'is_active': True, 'mobile_verified': True},
-        )
-        if not user.mobile_verified:
-            user.mobile_verified = True
-            user.is_active = True
-            user.save(update_fields=['mobile_verified', 'is_active', 'updated_at'])
+        # Bulk upload may store mobile as 10 digits (or other variants). Avoid creating
+        # a duplicate empty user row by reusing any existing variant.
+        user = get_user_by_mobile_variants(mobile)
+        if not user:
+            user = User.objects.create_user(
+                mobile=mobile,
+                password=User.objects.make_random_password(),
+                is_active=True,
+                mobile_verified=True,
+            )
+        else:
+            blocked = _blocked_response(user)
+            if blocked:
+                return blocked
+            if not user.mobile_verified or not user.is_active:
+                user.mobile_verified = True
+                user.is_active = True
+                user.save(update_fields=['mobile_verified', 'is_active', 'updated_at'])
         tokens = _tokens_for_user(user)
         response = Response({
             'success': True,
@@ -270,6 +361,9 @@ class VerifyEmailView(APIView):
             email=email,
             defaults={'is_active': True, 'email_verified': True},
         )
+        blocked = _blocked_response(user)
+        if blocked:
+            return blocked
         if not user.email_verified:
             user.email_verified = True
             user.is_active = True
@@ -299,23 +393,21 @@ class LoginView(APIView):
         ser = LoginSerializer(data=payload)
         ser.is_valid(raise_exception=True)
         user = ser.validated_data['user']
+        blocked = _blocked_response(user)
+        if blocked:
+            return blocked
         if not user.mobile_verified or not user.is_active:
             user.mobile_verified = True
             user.is_active = True
             user.save(update_fields=['mobile_verified', 'is_active', 'updated_at'])
         tokens = _tokens_for_user(user)
-        return Response({
+        response = Response({
             'success': True,
-            'data': {
-                'user': {
-                    'id': str(user.id),
-                    'email': user.email,
-                    'mobile': user.mobile,
-                    'role': user.role,
-                },
-                'tokens': tokens,
-            },
+            'data': get_verify_otp_response_data(user, tokens, request=request),
         }, status=status.HTTP_200_OK)
+        if getattr(settings, 'JWT_REFRESH_COOKIE_NAME', None):
+            _set_refresh_cookie(response, tokens['refresh'])
+        return response
 
 
 class TokenRefreshViewCustom(TokenRefreshView):
@@ -327,6 +419,26 @@ class TokenRefreshViewCustom(TokenRefreshView):
             getattr(settings, 'JWT_REFRESH_COOKIE_NAME', 'refresh_token'), ''
         )
         if refresh:
+            # Reject refresh for blocked or deleted/deactivated users so they cannot mint a
+            # new access token from an old refresh token after being blocked or removed.
+            try:
+                token = RefreshToken(refresh)
+                user_id = token.get('user_id') or token.get('id')
+                if user_id:
+                    refresh_user = User.objects.filter(id=user_id).only('is_blocked', 'is_active').first()
+                    if refresh_user and refresh_user.is_blocked:
+                        return Response({
+                            'success': False,
+                            'error': {'code': 403, 'message': 'Your account has been blocked.'},
+                        }, status=status.HTTP_403_FORBIDDEN)
+                    if not refresh_user or not refresh_user.is_active:
+                        return Response({
+                            'success': False,
+                            'error': {'code': 403, 'message': 'Your account is no longer active.'},
+                        }, status=status.HTTP_403_FORBIDDEN)
+            except Exception:
+                # Let the parent view return the standard invalid-token error.
+                pass
             from django.http import QueryDict
             q = QueryDict(mutable=True)
             q['refresh'] = refresh
@@ -429,7 +541,7 @@ class PasswordConfirmView(APIView):
         if email:
             user = User.objects.filter(email=email).first()
         else:
-            user = User.objects.filter(mobile=mobile).first()
+            user = get_user_by_mobile_variants(mobile)
         if not user:
             return Response({
                 'success': False,

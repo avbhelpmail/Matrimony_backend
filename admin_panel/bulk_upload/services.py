@@ -42,6 +42,8 @@ from profiles.models import (
     UserProfile,
     UserReligion,
 )
+from profiles.parent_status import normalize_parent_status
+from profiles.utils import get_profile_completion_data
 
 CACHE_PREFIX = "bulk_upload:"
 CACHE_TTL = 60 * 60  # 1 hour
@@ -122,8 +124,10 @@ _LABEL_TO_KEY: dict[str, str] = {
     "working location": "working_location",
     "about me": "about_me",
     "father name": "father_name",
+    "father status": "father_status",
     "father occupation": "father_occupation",
     "mother name": "mother_name",
+    "mother status": "mother_status",
     "mother occupation": "mother_occupation",
     "no. of brothers": "num_brothers",
     "no. of sisters": "num_sisters",
@@ -227,19 +231,24 @@ def _row_is_empty(row: dict[str, str]) -> bool:
 
 
 def normalize_mobile(raw: str) -> str | None:
+    from core.phone import extract_indian_mobile_10
+
     if raw is None:
         return None
-    digits = "".join(c for c in str(raw) if c.isdigit())
-    if len(digits) == 12 and digits.startswith("91"):
-        digits = digits[-10:]
-    if len(digits) == 11 and digits.startswith("0"):
-        digits = digits[-10:]
-    if len(digits) == 10:
-        return digits
+    mobile_10 = extract_indian_mobile_10(str(raw))
+    if mobile_10:
+        return f"+91{mobile_10}"
     return None
 
 
-def mobile_exists_in_db(mobile_10: str) -> bool:
+def mobile_exists_in_db(mobile_e164: str) -> bool:
+    digits = "".join(c for c in str(mobile_e164) if c.isdigit())
+    if len(digits) == 12 and digits.startswith("91"):
+        mobile_10 = digits[-10:]
+    elif len(digits) == 10:
+        mobile_10 = digits
+    else:
+        return False
     return User.objects.filter(
         Q(mobile=mobile_10)
         | Q(mobile="+91" + mobile_10)
@@ -453,6 +462,31 @@ def validate_rows(
                     }
                 )
 
+        father_status_norm = normalize_parent_status(row.get("father_status"))
+        if (
+            father_status_norm is None
+            and (row.get("father_status") is not None and str(row.get("father_status")).strip())
+        ):
+            row_errors.append(
+                {
+                    "row": row_index,
+                    "field": "father_status",
+                    "message": "Father's Status must be Alive or Late.",
+                }
+            )
+        mother_status_norm = normalize_parent_status(row.get("mother_status"))
+        if (
+            mother_status_norm is None
+            and (row.get("mother_status") is not None and str(row.get("mother_status")).strip())
+        ):
+            row_errors.append(
+                {
+                    "row": row_index,
+                    "field": "mother_status",
+                    "message": "Mother's Status must be Alive or Late.",
+                }
+            )
+
         errors.extend(row_errors)
 
         if row_errors:
@@ -493,13 +527,13 @@ def validate_rows(
         nb = (row.get("num_brothers") or "").strip()
         ns = (row.get("num_sisters") or "").strip()
         try:
-            brothers = max(0, int(float(nb))) if nb else 0
+            brothers = max(0, int(float(nb))) if nb else None
         except (ValueError, TypeError):
-            brothers = 0
+            brothers = None
         try:
-            sisters = max(0, int(float(ns))) if ns else 0
+            sisters = max(0, int(float(ns))) if ns else None
         except (ValueError, TypeError):
-            sisters = 0
+            sisters = None
 
         height_fk_id = None
         if height_cm is not None:
@@ -547,8 +581,10 @@ def validate_rows(
             "working_location": (row.get("working_location") or "").strip(),
             "about_me": (row.get("about_me") or "").strip(),
             "father_name": (row.get("father_name") or "").strip(),
+            "father_status": father_status_norm or "",
             "father_occupation": (row.get("father_occupation") or "").strip(),
             "mother_name": (row.get("mother_name") or "").strip(),
+            "mother_status": mother_status_norm or "",
             "mother_occupation": (row.get("mother_occupation") or "").strip(),
             "brothers": brothers,
             "sisters": sisters,
@@ -589,32 +625,40 @@ def delete_cached_import(token: str) -> None:
 
 def import_profile_row(payload: dict[str, Any], branch_id: int | None) -> None:
     """Create User + profile records from a validated payload."""
+    def _first(*keys, default=None):
+        for k in keys:
+            if k in payload and payload.get(k) not in (None, ""):
+                return payload.get(k)
+        return default
+
     dob = None
     if payload.get("dob"):
         dob = date.fromisoformat(payload["dob"])
 
     pwd = User.objects.make_random_password()
     email = payload.get("email") or None
+    mobile = _first("mobile", "phone")
     user = User.objects.create_user(
         email=email,
-        mobile=payload["mobile"],
+        mobile=mobile,
         password=pwd,
-        name=payload["name"],
+        name=payload.get("name") or "",
         dob=dob,
-        gender=payload["gender"],
+        gender=payload.get("gender") or "",
         branch_id=branch_id,
     )
     user.is_active = True
     user.mobile_verified = True
-    user.is_registration_profile_completed = True
     if email:
         user.email_verified = True
+    # Ensure this is a member profile for admin panel lists.
+    user.role = "user"
     user.save(
         update_fields=[
             "is_active",
             "mobile_verified",
-            "is_registration_profile_completed",
             "email_verified",
+            "role",
             "updated_at",
         ]
     )
@@ -624,13 +668,6 @@ def import_profile_row(payload: dict[str, Any], branch_id: int | None) -> None:
         user=user,
         defaults={
             "about_me": payload.get("about_me") or "",
-            "location_completed": True,
-            "religion_completed": True,
-            "personal_completed": True,
-            "family_completed": True,
-            "education_completed": True,
-            "about_completed": True,
-            "photos_completed": bool(payload.get("photo_url")),
             "horoscope_data": payload.get("horoscope_data") or {},
             "has_horoscope": has_horo,
         },
@@ -643,6 +680,7 @@ def import_profile_row(payload: dict[str, Any], branch_id: int | None) -> None:
             "state_id": payload.get("state_id"),
             "district_id": payload.get("district_id"),
             "city_id": payload.get("city_id"),
+            "address": payload.get("address") or "",
         },
     )
 
@@ -660,11 +698,13 @@ def import_profile_row(payload: dict[str, Any], branch_id: int | None) -> None:
             ur_defaults["caste"] = c.name
     UserReligion.objects.update_or_create(user=user, defaults=ur_defaults)
 
-    num_ch = int(payload.get("num_children") or 0)
+    # children keys vary by validator version
+    num_ch = int(_first("number_of_children", "num_children", default=0) or 0)
     weight = None
-    if payload.get("weight"):
+    weight_raw = _first("weight_kg", "weight")
+    if weight_raw is not None:
         try:
-            weight = Decimal(payload["weight"])
+            weight = Decimal(str(weight_raw))
         except (InvalidOperation, ValueError):
             weight = None
 
@@ -675,28 +715,50 @@ def import_profile_row(payload: dict[str, Any], branch_id: int | None) -> None:
         user=user,
         defaults={
             "marital_status_id": payload.get("marital_status_id"),
-            "has_children": num_ch > 0,
+            "has_children": bool(payload.get("has_children")) if payload.get("has_children") is not None else num_ch > 0,
             "number_of_children": num_ch,
             "children_living_with": payload.get("children_living_with") or "",
             "height_id": payload.get("height_id"),
             "height_text": height_text,
             "weight": weight,
             "colour": payload.get("complexion") or "",
+            "blood_group": payload.get("blood_group") or "",
         },
     )
 
+    def _optional_sibling_count(*keys: str) -> int | None:
+        raw = _first(*keys, default=None)
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        try:
+            return max(0, int(text))
+        except (TypeError, ValueError):
+            return None
+
+    brothers = _optional_sibling_count("brothers", "num_brothers")
+    sisters = _optional_sibling_count("sisters", "num_sisters")
+    married_brothers = _optional_sibling_count("married_brothers", "num_married_brothers")
+    married_sisters = _optional_sibling_count("married_sisters", "num_married_sisters")
+
+    fs = normalize_parent_status(payload.get("father_status"))
+    ms = normalize_parent_status(payload.get("mother_status"))
     UserFamily.objects.update_or_create(
         user=user,
         defaults={
             "father_name": payload.get("father_name") or "",
+            "father_status": (fs or ""),
             "father_occupation": payload.get("father_occupation") or "",
             "mother_name": payload.get("mother_name") or "",
+            "mother_status": (ms or ""),
             "mother_occupation": payload.get("mother_occupation") or "",
-            "brothers": int(payload.get("brothers") or 0),
-            "sisters": int(payload.get("sisters") or 0),
-            "married_brothers": 0,
-            "married_sisters": 0,
-            "about_family": "",
+            "brothers": brothers,
+            "sisters": sisters,
+            "married_brothers": married_brothers,
+            "married_sisters": married_sisters,
+            "about_family": payload.get("about_family") or "",
             "family_type": payload.get("family_type") or "",
             "family_status": payload.get("family_status") or "",
         },
@@ -705,11 +767,11 @@ def import_profile_row(payload: dict[str, Any], branch_id: int | None) -> None:
     UserEducation.objects.update_or_create(
         user=user,
         defaults={
-            "highest_education_id": payload.get("education_id"),
+            "highest_education_id": _first("highest_education_id", "education_id"),
             "education_subject_id": payload.get("education_subject_id"),
             "occupation_id": payload.get("occupation_id"),
             "annual_income_id": payload.get("annual_income_id"),
-            "employment_status": "",
+            "employment_status": _first("employment", "employment_status", default="") or "",
             "company": payload.get("company") or "",
             "working_location": payload.get("working_location") or "",
         },
@@ -719,6 +781,10 @@ def import_profile_row(payload: dict[str, Any], branch_id: int | None) -> None:
     if payload.get("photo_url"):
         photos_defaults["profile_photo_url"] = payload["photo_url"]
     UserPhotos.objects.update_or_create(user=user, defaults=photos_defaults)
+
+    completion = get_profile_completion_data(user)
+    user.is_registration_profile_completed = completion["profile_status"] == "completed"
+    user.save(update_fields=["is_registration_profile_completed", "updated_at"])
 
 
 def run_bulk_import(

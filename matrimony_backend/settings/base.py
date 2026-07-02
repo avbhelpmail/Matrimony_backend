@@ -2,6 +2,7 @@
 Base Django settings for matrimony_backend.
 """
 import os
+import sys
 from decimal import Decimal
 from pathlib import Path
 import environ
@@ -9,7 +10,9 @@ import environ
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 env = environ.Env(
     DEBUG=(bool, False),
-    DATABASE_ENGINE=(str, 'sqlite'),
+    DATABASE_ENGINE=(str, 'mysql'),
+    JWT_ACCESS_TOKEN_LIFETIME_MINUTES=(int, 180),
+    JWT_REFRESH_TOKEN_LIFETIME_MINUTES=(int, 432000),  # 300 days; same unit as access (minutes)
 )
 
 env_file = BASE_DIR / '.env'
@@ -50,6 +53,7 @@ INSTALLED_APPS = [
     'dashboard',
     'admin_panel.auth',
     'admin_panel.dashboard',
+    'admin_panel.staff_dashboard',
     'admin_panel.branch_dashboard',
     'admin_panel.staff_performance',
     'admin_panel.branches',
@@ -57,6 +61,10 @@ INSTALLED_APPS = [
     'admin_panel.plans',
     'admin_panel.subscriptions',
     'admin_panel.commissions',
+    'admin_panel.staff_commissions',
+    'admin_panel.staff_salary',
+    'admin_panel.staff_profiles',
+    'admin_panel.staff_payments',
     'admin_panel.my_commissions',
     'admin_panel.my_salary',
     'admin_panel.my_profiles',
@@ -66,7 +74,11 @@ INSTALLED_APPS = [
     'admin_panel.cash_payments',
     'admin_panel.district_analysis',
     'admin_panel.enquiries',
+    'admin_panel.staff_enquiries',
+    'admin_panel.staff_subscriptions',
     'admin_panel.success_stories',
+    'admin_panel.newsletter',
+    'admin_panel.app_config',
     'admin_panel.reports',
     'admin_panel.audit_log',
 ]
@@ -79,6 +91,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'admin_panel.audit_log.middleware.AuditLogMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -132,8 +145,8 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 AUTH_USER_MODEL = 'accounts.User'
 
-# Database: PostgreSQL (production) or SQLite (dev)
-_db_engine = env('DATABASE_ENGINE', default='sqlite')
+# Database: PostgreSQL, MySQL, or SQLite (dev)
+_db_engine = env('DATABASE_ENGINE', default='mysql')
 if _db_engine == 'postgres':
     DATABASES = {
         'default': {
@@ -145,6 +158,21 @@ if _db_engine == 'postgres':
             'PORT': env('DATABASE_PORT', default='5432'),
         }
     }
+elif _db_engine == 'mysql':
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.mysql',
+            'NAME': env('DATABASE_NAME', default='aiswaryamatrimony'),
+            'USER': env('DATABASE_USER', default='matrimony_user'),
+            'PASSWORD': env('DATABASE_PASSWORD', default=''),
+            'HOST': env('DATABASE_HOST', default='127.0.0.1'),
+            'PORT': env('DATABASE_PORT', default='3308'),
+            'OPTIONS': {
+                'charset': 'utf8mb4',
+                'init_command': "SET sql_mode='STRICT_TRANS_TABLES'",
+            },
+        }
+    }
 else:
     DATABASES = {
         'default': {
@@ -152,6 +180,24 @@ else:
             'NAME': BASE_DIR / 'db.sqlite3',
         }
     }
+
+
+def _mask_database_config(db_config):
+    return {
+        'ENGINE': db_config.get('ENGINE'),
+        'NAME': str(db_config.get('NAME', '')),
+        'USER': db_config.get('USER', ''),
+        'PASSWORD_SET': bool(db_config.get('PASSWORD')),
+        'HOST': db_config.get('HOST', ''),
+        'PORT': str(db_config.get('PORT', '')),
+    }
+
+
+if env.bool('LOG_DATABASE_CONFIG', default=True):
+    print(
+        f"Active database configuration: {_mask_database_config(DATABASES['default'])}",
+        file=sys.stderr,
+    )
 
 # Redis
 REDIS_URL = env('REDIS_URL', default='redis://localhost:6379/0')
@@ -194,11 +240,13 @@ REST_FRAMEWORK = {
     'EXCEPTION_HANDLER': 'core.exceptions.custom_exception_handler',
 }
 
-# SimpleJWT
+# SimpleJWT (both lifetimes in minutes; override via env)
 from datetime import timedelta
+_jwt_access_minutes = env('JWT_ACCESS_TOKEN_LIFETIME_MINUTES')
+_jwt_refresh_minutes = env('JWT_REFRESH_TOKEN_LIFETIME_MINUTES')
 SIMPLE_JWT = {
-    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=180),
-    'REFRESH_TOKEN_LIFETIME': timedelta(days=300),
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=_jwt_access_minutes),
+    'REFRESH_TOKEN_LIFETIME': timedelta(minutes=_jwt_refresh_minutes),
     'ROTATE_REFRESH_TOKENS': True,
     'BLACKLIST_AFTER_ROTATION': True,
     'ALGORITHM': 'RS256' if env('JWT_PUBLIC_KEY', default='') else 'HS256',
@@ -238,8 +286,14 @@ OTP_RATE_LIMIT_WINDOW_MINUTES = 10
 ASTROLOGY_PUBLIC_URL_MAX_AGE = env.int('ASTROLOGY_PUBLIC_URL_MAX_AGE', default=60 * 60 * 24 * 30)
 # Swiss Ephemeris: True = Lahiri sidereal (Prokerala-style Vedic); False = legacy tropical positions
 ASTROLOGY_SIDEREAL = env.bool('ASTROLOGY_SIDEREAL', default=True)
+# Local civil birth time timezone (defaults to IST; matches common Kerala matrimony desktop software)
+ASTROLOGY_BIRTH_TIMEZONE = env('ASTROLOGY_BIRTH_TIMEZONE', default='Asia/Kolkata')
+# Optional JSON map: {"ernakulam kerala india": [9.9816, 76.2673]} — overrides Nominatim when matched
+ASTROLOGY_PLACE_COORDINATES = env.json('ASTROLOGY_PLACE_COORDINATES', default={})
 # Dev-only: include debug trace fields in horoscope output (JD UTC, ayanamsa, flags, lat/lon source)
 ASTROLOGY_DEBUG_TRACE = env.bool('ASTROLOGY_DEBUG_TRACE', default=False)
+# Persisted grahanila / hashing: bump when calculation or stored JSON shape changes (invalidates Horoscope rows)
+ASTROLOGY_ENGINE_VERSION = env('ASTROLOGY_ENGINE_VERSION', default='2')
 
 # Razorpay (Jathakam / Thalakuri PDF purchases)
 RAZORPAY_KEY_ID = env('RAZORPAY_KEY_ID', default='')
@@ -254,6 +308,22 @@ JWT_REFRESH_COOKIE_NAME = env('JWT_REFRESH_COOKIE_NAME', default='refresh_token'
 JWT_REFRESH_COOKIE_HTTPONLY = True
 JWT_REFRESH_COOKIE_SECURE = env.bool('JWT_REFRESH_COOKIE_SECURE', default=not DEBUG)
 JWT_REFRESH_COOKIE_SAMESITE = 'Lax'
+
+# Staff panel — cash/UPI payment entry: block identical double-POST and rapid repeat for same customer (same staff).
+# Set STAFF_PAYMENT_SAME_CUSTOMER_COOLDOWN_SECONDS=0 in .env to allow back-to-back plans without waiting.
+STAFF_PAYMENT_IDENTICAL_DEDUP_SECONDS = env.int('STAFF_PAYMENT_IDENTICAL_DEDUP_SECONDS', default=120)
+STAFF_PAYMENT_SAME_CUSTOMER_COOLDOWN_SECONDS = env.int(
+    'STAFF_PAYMENT_SAME_CUSTOMER_COOLDOWN_SECONDS', default=900
+)
+
+# Salary slip / payslip header configuration. Override via .env to brand the
+# generated PDF with the correct organisation name, address, and logo.
+SALARY_SLIP_COMPANY_NAME = env('SALARY_SLIP_COMPANY_NAME', default='Aiswarya Matrimony')
+SALARY_SLIP_COMPANY_ADDRESS = env(
+    'SALARY_SLIP_COMPANY_ADDRESS',
+    default='',
+)
+SALARY_SLIP_LOGO_URL = env('SALARY_SLIP_LOGO_URL', default='')
 
 # AWS S3 / MinIO (optional; fallback to local MEDIA)
 USE_S3 = env.bool('USE_S3', default=False)

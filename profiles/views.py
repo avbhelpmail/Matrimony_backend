@@ -8,6 +8,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.parsers import JSONParser, FormParser, MultiPartParser
 from django.db import IntegrityError
+from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from core.media import absolute_media_url
@@ -20,6 +21,7 @@ from .utils import (
     generate_about_me,
     generate_about_me_suggestions,
     get_profile_completion_data,
+    is_profile_registration_complete,
     is_profile_visible_to_others,
 )
 from .serializers import (
@@ -46,45 +48,19 @@ from .serializers import (
     PhotosDetailsReadSerializer,
     AboutDetailsUpdateSerializer,
     BirthDetailsUpdateSerializer,
+    empty_education_details_read_data,
+    empty_family_details_read_data,
+    empty_location_details_read_data,
+    empty_personal_details_read_data,
+    empty_religion_details_read_data,
 )
+from admin_panel.audit_log.models import AuditLog
+from admin_panel.audit_log.utils import create_audit_log
 
 
-class ProfileDetailView(APIView):
-    """GET /api/v1/profile/ - complete profile grouped by sections."""
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request):
-        user = request.user
-        loc = UserLocation.objects.filter(user=user).select_related('country', 'state', 'district', 'city').first()
-        rel = UserReligion.objects.filter(user=user).select_related('religion', 'caste_fk', 'mother_tongue').first()
-        pers = UserPersonal.objects.filter(user=user).select_related('marital_status', 'height').first()
-        fam = UserFamily.objects.filter(user=user).first()
-        edu = UserEducation.objects.filter(user=user).select_related(
-            'highest_education', 'education_subject', 'occupation', 'annual_income'
-        ).first()
-        photos = UserPhotos.objects.filter(user=user).first()
-        profile = getattr(user, 'user_profile', None) or UserProfile.objects.filter(user=user).first()
-
-        def _empty_photos():
-            return {
-                'profile_photo': None, 'full_photo': None, 'selfie_photo': None, 'family_photo': None,
-                'aadhaar_front': None, 'aadhaar_back': None,
-            }
-
-        basic_ser = BasicDetailsReadSerializer(user)
-        data = {
-            'id': str(user.pk),
-            'matri_id': user.matri_id or '',
-            'basic_details': basic_ser.data,
-            'photos': PhotosDetailsReadSerializer(photos, context={'request': request}).data if photos else _empty_photos(),
-            'religion_details': ReligionDetailsReadSerializer(rel).data if rel else {},
-            'personal_details': PersonalDetailsReadSerializer(pers).data if pers else {},
-            'location_details': LocationDetailsReadSerializer(loc).data if loc else {},
-            'family_details': FamilyDetailsReadSerializer(fam).data if fam else {},
-            'education_details': EducationDetailsReadSerializer(edu).data if edu else {},
-            'about_me': profile.about_me if profile else '',
-        }
-        return Response({'success': True, 'data': data}, status=status.HTTP_200_OK)
+def _audit_member_profile(request, details: str, *, action: str | None = None) -> None:
+    # Staff/Branch-manager only logs: member profile self-updates should not create audit rows.
+    return
 
 
 def _build_profile_data_for_user(user, request=None, include_contact=False, include_family=True):
@@ -112,26 +88,64 @@ def _build_profile_data_for_user(user, request=None, include_contact=False, incl
         }
 
     basic_ser = BasicDetailsReadSerializer(user)
-    basic_data = basic_ser.data
+    basic_data = dict(basic_ser.data)
     if not include_contact:
-        basic_data = {k: v for k, v in basic_data.items() if k not in ('email', 'phone', 'phone_number')}
+        basic_data['email'] = None
+        basic_data['phone'] = None
 
     data = {
         'id': str(user.pk),
         'matri_id': user.matri_id or '',
         'basic_details': basic_data,
         'photos': PhotosDetailsReadSerializer(photos, context={'request': request}).data if photos else _empty_photos(),
-        'religion_details': ReligionDetailsReadSerializer(rel).data if rel else {},
-        'personal_details': PersonalDetailsReadSerializer(pers).data if pers else {},
-        'location_details': LocationDetailsReadSerializer(loc).data if loc else {},
-        'education_details': EducationDetailsReadSerializer(edu).data if edu else {},
+        'religion_details': ReligionDetailsReadSerializer(rel).data if rel else empty_religion_details_read_data(),
+        'personal_details': PersonalDetailsReadSerializer(pers).data if pers else empty_personal_details_read_data(),
+        'location_details': LocationDetailsReadSerializer(loc).data if loc else empty_location_details_read_data(),
+        'education_details': EducationDetailsReadSerializer(edu).data if edu else empty_education_details_read_data(),
         'about_me': profile.about_me if profile else '',
     }
     if include_family:
-        data['family_details'] = FamilyDetailsReadSerializer(fam).data if fam else {}
+        data['family_details'] = FamilyDetailsReadSerializer(fam).data if fam else empty_family_details_read_data()
     else:
-        data['family_details'] = {}
+        data['family_details'] = empty_family_details_read_data()
+
+    # Horoscope birth inputs (for admin/staff/branch edit prefill). Exact time and
+    # coordinates are only exposed on contact-level reads to avoid leaking them on
+    # public previews.
+    data['horoscope_details'] = {
+        'has_horoscope': bool(profile and profile.has_horoscope),
+        'time_of_birth': (
+            profile.time_of_birth.strftime('%H:%M')
+            if (include_contact and profile and profile.time_of_birth)
+            else None
+        ),
+        'place_of_birth': (
+            (profile.place_of_birth or '') if (include_contact and profile) else ''
+        ),
+        'birth_latitude': (
+            profile.birth_latitude if (include_contact and profile) else None
+        ),
+        'birth_longitude': (
+            profile.birth_longitude if (include_contact and profile) else None
+        ),
+        'birth_timezone': (
+            profile.birth_timezone if (include_contact and profile) else None
+        ),
+    }
     return data
+
+
+class ProfileDetailView(APIView):
+    """GET /api/v1/profile/ - complete profile grouped by sections."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        completion = get_profile_completion_data(user)
+        data = _build_profile_data_for_user(user, request, include_contact=True, include_family=True)
+        data['profile_completion_percentage'] = completion['profile_completion_percentage']
+        return Response({'success': True, 'data': data}, status=status.HTTP_200_OK)
 
 
 class ProfilePreviewByMatriIdView(APIView):
@@ -145,8 +159,16 @@ class ProfilePreviewByMatriIdView(APIView):
     def get(self, request, matri_id):
         from accounts.models import User
         from matches.utils import age_from_dob
-        from plans.services import can_view_contact, can_view_profile, can_send_interest, can_chat
-        from plans.models import ProfileView as ProfileViewModel, Interest
+        from plans.services import (
+            can_view_contact,
+            can_view_profile,
+            can_send_interest,
+            can_chat,
+            get_interest_ui_state_for_viewer,
+            has_accepted_interest_between,
+            has_unlocked_profile,
+            user_has_active_plan,
+        )
         from wishlist.models import Wishlist
 
         viewer = request.user
@@ -169,21 +191,10 @@ class ProfilePreviewByMatriIdView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        is_viewed_by_me = ProfileViewModel.objects.filter(viewer=viewer, viewed_user=profile_user).exists()
-        raw_interest_status = Interest.objects.filter(
-            sender=viewer,
-            receiver=profile_user,
-        ).values_list('status', flat=True).first()
-        is_interest_sent = raw_interest_status in (Interest.STATUS_PENDING, Interest.STATUS_ACCEPTED)
-        if raw_interest_status == Interest.STATUS_ACCEPTED:
-            interest_status = 'accepted'
-        elif raw_interest_status == Interest.STATUS_REJECTED:
-            interest_status = 'rejected'
-        elif raw_interest_status == Interest.STATUS_PENDING:
-            interest_status = 'sent'
-        else:
-            # Includes cancelled or no row.
-            interest_status = 'pending'
+        target_up = UserProfile.objects.filter(user=profile_user).first()
+        has_plan = user_has_active_plan(viewer)
+        already_unlocked = has_unlocked_profile(viewer, target_up)
+        interest_status, is_interest_sent = get_interest_ui_state_for_viewer(viewer, profile_user)
         is_wishlisted = Wishlist.objects.filter(user=viewer, profile=profile_user).exists()
 
         # Reuse existing helper to gather profile data without contact details.
@@ -201,10 +212,9 @@ class ProfilePreviewByMatriIdView(APIView):
 
         city = location.get('city')
         state = location.get('state')
-        if city and state:
-            location_str = f'{city}, {state}'
-        else:
-            location_str = city or state or None
+        # Preview card expects the location field to carry city first.
+        # Keep state as a fallback when city is not available.
+        location_str = city or state or None
 
         height_val = personal.get('height_cm')
         height_str = None
@@ -224,7 +234,18 @@ class ProfilePreviewByMatriIdView(APIView):
         can_view_flag, _ = can_view_profile(viewer)
         can_send_interest_flag, _ = can_send_interest(viewer)
         can_chat_flag, _ = can_chat(viewer)
-        is_able_to_view = bool(is_viewed_by_me or can_view_flag)
+        can_chat_effective = bool(
+            can_chat_flag and has_accepted_interest_between(viewer, profile_user)
+        )
+        is_able_to_view = bool(has_plan and (already_unlocked or can_view_flag))
+        is_viewed_by_me = bool(has_plan and already_unlocked)
+        opposite_profile = getattr(profile_user, 'user_profile', None)
+        can_horoscope_match = bool(
+            getattr(profile_user, 'dob', None)
+            and opposite_profile
+            and getattr(opposite_profile, 'time_of_birth', None)
+            and (getattr(opposite_profile, 'place_of_birth', '') or '').strip()
+        )
 
         data = {
             'matri_id': profile_user.matri_id or '',
@@ -249,16 +270,16 @@ class ProfilePreviewByMatriIdView(APIView):
             'is_already_viewed': is_viewed_by_me,
             'can_view_details': is_able_to_view,
             'can_send_interest': can_send_interest_flag,
-            'can_chat': can_chat_flag,
+            'can_chat': can_chat_effective,
             'is_interest_sent': is_interest_sent,
             'interest_status': interest_status,
             'is_horoscope_sent': False,
+            'can_horoscope_match': can_horoscope_match,
         }
 
         out = {'success': True, 'data': {**data, 'is_viewed_by_me': is_viewed_by_me}}
 
-        # If the viewer already unlocked this profile via a prior full-view,
-        # include full details here too (without consuming profile view credits again).
+        # Include full details only when the viewer has an active plan and already unlocked.
         if is_viewed_by_me:
             out['data']['profile'] = _build_profile_data_for_user(
                 profile_user, request=request, include_contact=True, include_family=True
@@ -280,7 +301,12 @@ class PublicProfileByMatriIdView(APIView):
 
     def get(self, request, matri_id):
         from accounts.models import User
-        from plans.services import PlanLimitService, get_plan_info_for_response
+        from plans.services import (
+            PlanLimitService,
+            get_plan_info_for_response,
+            has_unlocked_profile,
+            user_has_active_plan,
+        )
         from plans.models import ProfileView as ProfileViewModel
         from django.db import transaction
 
@@ -303,7 +329,9 @@ class PublicProfileByMatriIdView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        already_viewed = ProfileViewModel.objects.filter(viewer=viewer, viewed_user=profile_user).exists()
+        target_up = UserProfile.objects.filter(user=profile_user).first()
+        has_plan = user_has_active_plan(viewer)
+        already_unlocked = has_unlocked_profile(viewer, target_up)
         can_view, remaining = PlanLimitService.can_view_profile(viewer)
         plan_info = get_plan_info_for_response(viewer)
         # Build plan block for "view details" UI so frontend can display plan
@@ -315,21 +343,24 @@ class PublicProfileByMatriIdView(APIView):
             'chat_remaining': plan_info.get('chat_remaining'),
         }
 
-        if already_viewed:
-            # Already unlocked earlier; do not decrement again.
+        if has_plan and already_unlocked:
+            # Already unlocked with an active plan; bump last_viewed_at without consuming again.
             data = _build_profile_data_for_user(profile_user, request=request, include_contact=True, include_family=True)
+            if target_up:
+                ProfileViewModel.touch(viewer, target_up)
         elif can_view:
-            # First-time full view: record view and consume once (idempotent with get_or_create).
+            # First-time paid unlock: record unlock and consume profile-view credit once.
             data = _build_profile_data_for_user(profile_user, request=request, include_contact=True, include_family=True)
             with transaction.atomic():
-                _, created = ProfileViewModel.objects.get_or_create(viewer=viewer, viewed_user=profile_user)
-                if created:
-                    PlanLimitService.consume_profile_view(viewer)
+                if target_up:
+                    _, _, newly_unlocked = ProfileViewModel.touch(viewer, target_up, unlock=True)
+                    if newly_unlocked:
+                        PlanLimitService.consume_profile_view(viewer)
             # Refresh plan_block after potential decrement
             plan_info = get_plan_info_for_response(viewer)
             plan_block['profile_views_remaining'] = plan_info.get('profile_views_remaining')
         else:
-            # Limited profile: no contact, no family
+            # No active plan, no balance, or not yet unlocked — limited profile only.
             data = _build_profile_data_for_user(profile_user, request=request, include_contact=False, include_family=False)
 
         return Response({
@@ -339,6 +370,51 @@ class PublicProfileByMatriIdView(APIView):
                 'plan': plan_block,
             }
         }, status=status.HTTP_200_OK)
+
+
+class ProfileViewRecordView(APIView):
+    """
+    POST /api/v1/profiles/{matri_id}/view/
+    Idempotently records that the logged-in user viewed this profile (match ordering & analytics).
+    Call as many times as needed for the same matri_id; each call updates last_viewed_at for home-slider reordering.
+    Does NOT unlock full contact/family (touch uses unlock=False); paid unlock happens via full-profile or contact APIs.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, matri_id):
+        from accounts.models import User
+        from plans.models import ProfileView
+
+        try:
+            profile_user = User.objects.get(matri_id=matri_id, is_active=True)
+        except User.DoesNotExist:
+            return Response(
+                {'success': False, 'error': {'code': 404, 'message': 'Profile not found.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if profile_user.pk == request.user.pk:
+            return Response(
+                {'success': False, 'error': {'code': 400, 'message': 'Cannot view own profile.'}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not is_profile_visible_to_others(profile_user):
+            return Response(
+                {'success': False, 'error': {'code': 404, 'message': 'Profile not found.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        up = UserProfile.objects.filter(user=profile_user).first()
+        if not up:
+            return Response(
+                {'success': False, 'error': {'code': 404, 'message': 'Profile not found.'}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        try:
+            ProfileView.touch(request.user, up, unlock=False)
+        except IntegrityError:
+            ProfileView.objects.filter(viewer=request.user, profile=up).update(
+                last_viewed_at=timezone.now()
+            )
+        return Response({'success': True}, status=status.HTTP_200_OK)
 
 
 class ProfileCompletionView(APIView):
@@ -376,6 +452,22 @@ class ProfileCompletionView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+class ProfileRegistrationCompletedView(APIView):
+    """
+    GET /api/v1/profile/registration-completed/
+    Returns whether all registration steps (profile sections + partner preference) are done.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response({
+            'success': True,
+            'data': {
+                'is_profile_completed': is_profile_registration_complete(request.user),
+            },
+        }, status=status.HTTP_200_OK)
+
+
 class ProfileViewsView(APIView):
     """
     GET /api/v1/profile/views/
@@ -385,7 +477,7 @@ class ProfileViewsView(APIView):
 
     def get(self, request):
         from plans.models import ProfileView
-        total = ProfileView.objects.filter(viewed_user=request.user).count()
+        total = ProfileView.objects.filter(profile__user=request.user).count()
         return Response({
             'success': True,
             'data': {'total_views': total},
@@ -424,20 +516,68 @@ class BasicDetailsView(APIView):
             ser.save()
         except IntegrityError:
             raise ValidationError({'email': ['Email already exists. Please use a different email.']})
+        _audit_member_profile(request, "Basic details updated.")
         return Response({'success': True, 'data': BasicDetailsReadSerializer(ser.instance).data}, status=status.HTTP_200_OK)
 
 
 class ProfileLocationView(APIView):
     permission_classes = [IsAuthenticated]
 
+    _HOROSCOPE_KEYS = (
+        'has_horoscope', 'birth_time', 'time_of_birth', 'birth_place',
+        'place_of_birth', 'birth_latitude', 'latitude', 'birth_longitude',
+        'longitude', 'birth_timezone', 'timezone',
+    )
+
+    def _apply_horoscope(self, request):
+        """
+        Persist optional horoscope birth inputs and upsert the EXE bridge row.
+
+        No-op when the payload carries no horoscope fields, so plain location
+        saves keep their legacy behavior. Raises DRF ValidationError on invalid
+        horoscope input (surfaces as the standard 400 envelope).
+        """
+        if not any(k in request.data for k in self._HOROSCOPE_KEYS):
+            return
+        from astrology.services.horoscope_profile_service import (
+            HoroscopeInputSerializer,
+            apply_profile_creation_horoscope,
+        )
+
+        dob = getattr(request.user, 'dob', None)
+        horo = HoroscopeInputSerializer(
+            data=request.data, context={'date_of_birth': dob}
+        )
+        horo.is_valid(raise_exception=True)
+        profile, _ = UserProfile.objects.get_or_create(
+            user=request.user, defaults={}
+        )
+        apply_profile_creation_horoscope(
+            user=request.user,
+            profile=profile,
+            horoscope_input=dict(horo.validated_data),
+            name=request.user.name,
+            dob=dob,
+        )
+
+    def _horoscope_block(self, request):
+        profile = UserProfile.objects.filter(user=request.user).first()
+        return {
+            'has_horoscope': bool(getattr(profile, 'has_horoscope', False)),
+            'birth_time': profile.time_of_birth if profile else None,
+            'birth_place': getattr(profile, 'place_of_birth', '') if profile else '',
+            'birth_latitude': getattr(profile, 'birth_latitude', None) if profile else None,
+            'birth_longitude': getattr(profile, 'birth_longitude', None) if profile else None,
+            'birth_timezone': getattr(profile, 'birth_timezone', None) if profile else None,
+        }
+
     def get(self, request):
         loc = UserLocation.objects.filter(user=request.user).select_related(
             'country', 'state', 'district', 'city'
         ).first()
-        if not loc:
-            return Response({'success': True, 'data': {}}, status=status.HTTP_200_OK)
-        ser = LocationDetailsReadSerializer(loc)
-        return Response({'success': True, 'data': ser.data}, status=status.HTTP_200_OK)
+        data = LocationDetailsReadSerializer(loc).data if loc else {}
+        data['horoscope'] = self._horoscope_block(request)
+        return Response({'success': True, 'data': data}, status=status.HTTP_200_OK)
 
     def patch(self, request):
         ser = LocationDetailsUpdateSerializer(data=request.data, partial=True)
@@ -447,18 +587,24 @@ class ProfileLocationView(APIView):
             if ser.validated_data.get(k) is not None:
                 defaults[k] = ser.validated_data[k]
         loc, _ = UserLocation.objects.update_or_create(user=request.user, defaults=defaults)
+        self._apply_horoscope(request)
         out_ser = LocationDetailsReadSerializer(
             UserLocation.objects.filter(user=request.user).select_related(
                 'country', 'state', 'district', 'city'
             ).first()
         )
-        return Response({'success': True, 'data': out_ser.data}, status=status.HTTP_200_OK)
+        data = out_ser.data
+        data['horoscope'] = self._horoscope_block(request)
+        _audit_member_profile(request, "Location details updated.")
+        return Response({'success': True, 'data': data}, status=status.HTTP_200_OK)
 
     def post(self, request):
         ser = UserLocationSerializer(data=request.data, context={'request': request})
         ser.is_valid(raise_exception=True)
         ser.create(ser.validated_data)
+        self._apply_horoscope(request)
         mark_profile_step_completed(request.user, 'location')
+        _audit_member_profile(request, "Location details created.")
         return Response({'success': True, 'message': 'Location saved.'}, status=status.HTTP_200_OK)
 
 
@@ -474,7 +620,7 @@ class ProfileReligionView(APIView):
         return Response({'success': True, 'data': ReligionDetailsReadSerializer(rel).data}, status=status.HTTP_200_OK)
 
     def patch(self, request):
-        ser = ReligionDetailsUpdateSerializer(data=request.data, partial=True)
+        ser = ReligionDetailsUpdateSerializer(data=request.data, partial=True, context={'request': request})
         ser.is_valid(raise_exception=True)
         defaults = {'partner_religion_preference': ser.validated_data.get('partner_religion_preference', '')}
         if ser.validated_data.get('religion_id') is not None:
@@ -487,13 +633,18 @@ class ProfileReligionView(APIView):
             defaults['partner_preference_type'] = ser.validated_data['partner_preference_type']
         if 'partner_religion_ids' in ser.validated_data:
             defaults['partner_religion_ids'] = ser.validated_data['partner_religion_ids']
-        if 'partner_caste_preference' in ser.validated_data:
-            defaults['partner_caste_preference'] = ser.validated_data['partner_caste_preference']
+        if 'partner_caste_preferences' in ser.validated_data:
+            defaults['partner_caste_preferences'] = ser.validated_data['partner_caste_preferences']
+        if 'partner_age_from' in ser.validated_data:
+            defaults['partner_age_from'] = ser.validated_data['partner_age_from']
+        if 'partner_age_to' in ser.validated_data:
+            defaults['partner_age_to'] = ser.validated_data['partner_age_to']
         UserReligion.objects.update_or_create(user=request.user, defaults=defaults)
         mark_profile_step_completed(request.user, 'religion')
         rel = UserReligion.objects.filter(user=request.user).select_related(
             'religion', 'caste_fk', 'mother_tongue'
         ).first()
+        _audit_member_profile(request, "Religion details updated.")
         return Response({
             'success': True,
             'data': ReligionDetailsReadSerializer(rel).data if rel else {},
@@ -517,8 +668,13 @@ class PartnerPreferencesView(APIView):
         if not rel:
             data = {
                 'partner_preference_type': UserReligion.PARTNER_PREFERENCE_ALL,
-                'partner_religion_ids': [],
-                'partner_caste_preference': UserReligion.PARTNER_CASTE_ANY,
+                'partner_preference_type_label': dict(UserReligion.PARTNER_PREFERENCE_TYPE_CHOICES).get(
+                    UserReligion.PARTNER_PREFERENCE_ALL, ''
+                ),
+                'partner_religion_names': [],
+                'partner_caste_preferences': {},
+                'partner_age_from': None,
+                'partner_age_to': None,
             }
             return Response({'success': True, 'data': data}, status=status.HTTP_200_OK)
         data = PartnerPreferencesReadSerializer(rel).data
@@ -532,10 +688,20 @@ class PartnerPreferencesView(APIView):
         return self._update_preferences(request)
 
     def _update_preferences(self, request):
-        ser = PartnerPreferencesUpdateSerializer(data=request.data, partial=True)
-        ser.is_valid(raise_exception=True)
         rel, _ = UserReligion.objects.get_or_create(user=request.user, defaults={})
-        for key in ('partner_preference_type', 'partner_religion_ids', 'partner_caste_preference'):
+        ser = PartnerPreferencesUpdateSerializer(
+            data=request.data,
+            partial=True,
+            context={'request': request, 'existing_obj': rel, 'user': request.user},
+        )
+        ser.is_valid(raise_exception=True)
+        for key in (
+            'partner_preference_type',
+            'partner_religion_ids',
+            'partner_caste_preferences',
+            'partner_age_from',
+            'partner_age_to',
+        ):
             if key in ser.validated_data:
                 setattr(rel, key, ser.validated_data[key])
         rel.save()
@@ -582,9 +748,16 @@ class ProfilePersonalView(APIView):
             pers.colour = ser.validated_data['colour']
         if 'blood_group' in ser.validated_data:
             pers.blood_group = ser.validated_data['blood_group']
+        from .serializers import _persist_personal_reason_for_divorce
+        _persist_personal_reason_for_divorce(
+            pers,
+            ser.validated_data,
+            marital_status_id=ser.validated_data.get('marital_status'),
+        )
         pers.save()
         mark_profile_step_completed(request.user, 'personal')
         pers = UserPersonal.objects.filter(user=request.user).select_related('marital_status', 'height').first()
+        _audit_member_profile(request, "Personal details updated.")
         return Response({'success': True, 'data': PersonalDetailsReadSerializer(pers).data}, status=status.HTTP_200_OK)
 
     def post(self, request):
@@ -600,9 +773,11 @@ class ProfileFamilyView(APIView):
     parser_classes = [JSONParser]  # Family details are JSON only; avoid multipart parse errors
 
     def get(self, request):
+        from .serializers import empty_family_details_read_data
+
         fam = UserFamily.objects.filter(user=request.user).first()
         if not fam:
-            return Response({'success': True, 'data': {}}, status=status.HTTP_200_OK)
+            return Response({'success': True, 'data': empty_family_details_read_data()}, status=status.HTTP_200_OK)
         return Response({'success': True, 'data': FamilyDetailsReadSerializer(fam).data}, status=status.HTTP_200_OK)
 
     def patch(self, request):
@@ -613,6 +788,7 @@ class ProfileFamilyView(APIView):
             setattr(fam, k, ser.validated_data[k])
         fam.save()
         mark_profile_step_completed(request.user, 'family')
+        _audit_member_profile(request, "Family details updated.")
         return Response({'success': True, 'data': FamilyDetailsReadSerializer(fam).data}, status=status.HTTP_200_OK)
 
 
@@ -648,6 +824,7 @@ class ProfileEducationView(APIView):
         edu = UserEducation.objects.filter(user=request.user).select_related(
             'highest_education', 'education_subject', 'occupation', 'annual_income'
         ).first()
+        _audit_member_profile(request, "Education details updated.")
         return Response({'success': True, 'data': EducationDetailsReadSerializer(edu).data}, status=status.HTTP_200_OK)
 
     def post(self, request):
@@ -690,6 +867,7 @@ class ProfileAboutView(APIView):
             profile.about_me = ser.validated_data['about_me']
         profile.save()
         mark_profile_step_completed(request.user, 'about')
+        _audit_member_profile(request, "About me updated.")
         return Response({'success': True, 'data': {'about_me': profile.about_me}}, status=status.HTTP_200_OK)
 
     def post(self, request):
@@ -727,6 +905,7 @@ class ProfilePhotosView(APIView):
         ser.is_valid(raise_exception=True)
         ser.save()
         mark_profile_step_completed(request.user, 'photos')
+        _audit_member_profile(request, "Photos updated.")
         return Response({
             'success': True,
             'data': PhotosDetailsReadSerializer(ser.instance, context={'request': request}).data,
@@ -770,6 +949,7 @@ class ProfilePhotosView(APIView):
         image_field.delete(save=False)
         setattr(photos, field_name, None)
         photos.save()
+        _audit_member_profile(request, f"Photo deleted: {field_name}.", action=AuditLog.ACTION_DELETE)
 
         return Response(
             {
@@ -788,6 +968,7 @@ class ProfileCompleteView(APIView):
         user = request.user
         user.is_registration_profile_completed = True
         user.save(update_fields=['is_registration_profile_completed', 'updated_at'])
+        _audit_member_profile(request, "Profile marked complete.")
         return Response({
             'success': True,
             'message': 'Profile marked as complete.',
@@ -815,6 +996,7 @@ class ProfileBirthDetailsView(APIView):
         profile.time_of_birth = serializer.validated_data['time_of_birth']
         profile.place_of_birth = serializer.validated_data['place_of_birth']
         profile.save(update_fields=['time_of_birth', 'place_of_birth', 'updated_at'])
+        _audit_member_profile(request, "Birth details updated.")
         return Response({
             'success': True,
             'message': 'Birth details updated successfully.',

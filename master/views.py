@@ -3,6 +3,7 @@ Master dropdown APIs with live search (optional ?search=).
 CRUD ViewSets for Religion, Caste, MotherTongue (admin write, all read).
 """
 from rest_framework import generics, viewsets
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny
 from rest_framework.filters import SearchFilter
 from django_filters.rest_framework import DjangoFilterBackend
@@ -12,21 +13,29 @@ from core.permissions import ReadOnlyOrAdmin
 from .filters import CasteFilter
 from .models import (
     Country, State, District, City,
-    Religion, Caste, MotherTongue, Height, MaritalStatus, IncomeRange,
+    Religion, Caste, MotherTongue, Height, MaritalStatus, Complexion, IncomeRange,
     Education, EducationSubject, Occupation, EmploymentStatus,
 )
 from .serializers import (
     CountrySerializer, StateSerializer, DistrictSerializer, CitySerializer,
     ReligionSerializer, CasteSerializer, MotherTongueSerializer, HeightSerializer,
-    MaritalStatusSerializer, IncomeRangeSerializer,
+    MaritalStatusSerializer, ComplexionSerializer, IncomeRangeSerializer,
     EducationSerializer, EducationSubjectSerializer, OccupationSerializer,
     EmploymentStatusSerializer,
 )
 
 
+class MasterListPagination(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = 'limit'
+    max_page_size = 200
+
+
 class CountryList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = CountrySerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         qs = Country.objects.filter(is_active=True).order_by('name')
@@ -38,7 +47,9 @@ class CountryList(generics.ListAPIView):
 
 class StateList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = StateSerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         qs = State.objects.filter(is_active=True).select_related('country').order_by('name')
@@ -53,7 +64,9 @@ class StateList(generics.ListAPIView):
 
 class DistrictList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = DistrictSerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         qs = District.objects.filter(is_active=True).select_related('state').order_by('name')
@@ -68,13 +81,32 @@ class DistrictList(generics.ListAPIView):
 
 class CityList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = CitySerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         qs = City.objects.filter(is_active=True).select_related('district').order_by('name')
-        district_id = self.request.query_params.get('district_id')
-        if district_id:
-            qs = qs.filter(district_id=district_id)
+        district_ids = []
+        seen = set()
+        for raw in self.request.query_params.getlist('district_id'):
+            for part in str(raw).split(','):
+                s = part.strip()
+                if s.isdigit():
+                    val = int(s)
+                    if val not in seen:
+                        seen.add(val)
+                        district_ids.append(val)
+        for raw in self.request.query_params.getlist('district_ids'):
+            for part in str(raw).split(','):
+                s = part.strip()
+                if s.isdigit():
+                    val = int(s)
+                    if val not in seen:
+                        seen.add(val)
+                        district_ids.append(val)
+        if district_ids:
+            qs = qs.filter(district_id__in=district_ids)
         search = self.request.query_params.get('search', '').strip()
         if search:
             qs = qs.filter(name__icontains=search)
@@ -83,7 +115,9 @@ class CityList(generics.ListAPIView):
 
 class ReligionList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = ReligionSerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         qs = Religion.objects.filter(is_active=True).order_by('name')
@@ -95,7 +129,9 @@ class ReligionList(generics.ListAPIView):
 
 class MotherTongueList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = MotherTongueSerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         qs = MotherTongue.objects.filter(is_active=True).order_by('name')
@@ -107,7 +143,9 @@ class MotherTongueList(generics.ListAPIView):
 
 class HeightList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = HeightSerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         return Height.objects.filter(is_active=True).order_by('value_cm')
@@ -115,15 +153,29 @@ class HeightList(generics.ListAPIView):
 
 class MaritalStatusList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = MaritalStatusSerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         return MaritalStatus.objects.filter(is_active=True).order_by('name')
 
 
+class ComplexionList(generics.ListAPIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    serializer_class = ComplexionSerializer
+    pagination_class = MasterListPagination
+
+    def get_queryset(self):
+        return Complexion.objects.filter(is_active=True).order_by('name')
+
+
 class IncomeRangeList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = IncomeRangeSerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         return IncomeRange.objects.filter(is_active=True).order_by('min_value')
@@ -131,7 +183,9 @@ class IncomeRangeList(generics.ListAPIView):
 
 class EducationList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = EducationSerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         qs = Education.objects.filter(is_active=True).order_by('name')
@@ -143,7 +197,9 @@ class EducationList(generics.ListAPIView):
 
 class EducationSubjectList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = EducationSubjectSerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         qs = EducationSubject.objects.filter(is_active=True).order_by('name')
@@ -158,7 +214,9 @@ class EducationSubjectList(generics.ListAPIView):
 
 class OccupationList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = OccupationSerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         qs = Occupation.objects.filter(is_active=True).order_by('name')
@@ -170,7 +228,9 @@ class OccupationList(generics.ListAPIView):
 
 class EmploymentStatusList(generics.ListAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
     serializer_class = EmploymentStatusSerializer
+    pagination_class = MasterListPagination
 
     def get_queryset(self):
         qs = EmploymentStatus.objects.filter(is_active=True).order_by('name')
@@ -185,6 +245,8 @@ class EmploymentStatusList(generics.ListAPIView):
 class ReligionViewSet(viewsets.ModelViewSet):
     serializer_class = ReligionSerializer
     permission_classes = [ReadOnlyOrAdmin]
+    authentication_classes = []
+    pagination_class = MasterListPagination
     filter_backends = [SearchFilter]
     search_fields = ['name']
 
@@ -199,6 +261,8 @@ class ReligionViewSet(viewsets.ModelViewSet):
 class CasteViewSet(viewsets.ModelViewSet):
     serializer_class = CasteSerializer
     permission_classes = [ReadOnlyOrAdmin]
+    authentication_classes = []
+    pagination_class = MasterListPagination
     filter_backends = [DjangoFilterBackend, SearchFilter]
     filterset_class = CasteFilter
     search_fields = ['name']
@@ -214,6 +278,8 @@ class CasteViewSet(viewsets.ModelViewSet):
 class MotherTongueViewSet(viewsets.ModelViewSet):
     serializer_class = MotherTongueSerializer
     permission_classes = [ReadOnlyOrAdmin]
+    authentication_classes = []
+    pagination_class = MasterListPagination
     filter_backends = [SearchFilter]
     search_fields = ['name']
 
